@@ -1,0 +1,50 @@
+{
+  "name": "@sqlorbit/prisma",
+  "version": "0.1.0-alpha.1",
+  "description": "Prisma instrumentation for SQLOrbit: SQL statement timing, failures and request attribution through Prisma driver adapters and a query extension.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArsenDev96/sqlorbit-source.git",
+    "directory": "packages/prisma"
+  },
+  "homepage": "https://github.com/ArsenDev96/sqlorbit-source#readme",
+  "bugs": {
+    "url": "https://github.com/ArsenDev96/sqlorbit-source/issues"
+  },
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "!dist/**/*.tsbuildinfo"
+  ],
+  "engines": {
+    "node": "^22.0.0 || ^24.0.0"
+  },
+  "dependencies": {
+    "@sqlorbit/core": "0.1.0-alpha.1"
+  },
+  "peerDependencies": {
+    "@prisma/client": "^6.16.0 || ^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@prisma/client": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@prisma/adapter-mariadb": "7.10.1",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "prisma": "7.10.1"
+  }
+}

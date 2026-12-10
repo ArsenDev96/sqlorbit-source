@@ -1,0 +1,50 @@
+{
+  "name": "@sqlorbit/mikro-orm",
+  "version": "0.1.0-alpha.1",
+  "description": "MikroORM instrumentation for SQLOrbit: query timing, failures and request attribution through MikroORM's public logger API.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArsenDev96/sqlorbit-source.git",
+    "directory": "packages/mikro-orm"
+  },
+  "homepage": "https://github.com/ArsenDev96/sqlorbit-source#readme",
+  "bugs": {
+    "url": "https://github.com/ArsenDev96/sqlorbit-source/issues"
+  },
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "!dist/**/*.tsbuildinfo"
+  ],
+  "engines": {
+    "node": "^22.0.0 || ^24.0.0"
+  },
+  "dependencies": {
+    "@sqlorbit/core": "0.1.0-alpha.1"
+  },
+  "peerDependencies": {
+    "@mikro-orm/core": "^6.6.14 || ^7.0.14"
+  },
+  "peerDependenciesMeta": {
+    "@mikro-orm/core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@mikro-orm/core": "7.2.5",
+    "@mikro-orm/mariadb": "7.2.5",
+    "@mikro-orm/postgresql": "7.2.5",
+    "kysely": "0.29.6"
+  }
+}

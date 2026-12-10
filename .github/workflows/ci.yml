@@ -1,0 +1,241 @@
+# Continuous integration. Read-only: builds and tests, never publishes. Third-party actions are
+# pinned to commit SHAs and checkouts keep no token (tests/ci/release-workflow.test.mjs).
+#
+# Linux runs every suite (GitHub's Ubuntu runners have Docker for the
+# disposable MariaDB and PostgreSQL containers; SQLite runs in-process).
+# GitHub's Windows runners cannot run Linux containers, so Windows CI covers
+# typecheck, build and the unit/HTTP suites; the database, browser and install
+# suites are also run on Windows manually.
+#
+# Jobs:
+#   linux       Node 22 and 24: unit, integration (all nine database integrations), e2e,
+#               NestJS clean install, dependency gate.
+#   standalone  Node 22 and 24: every packed-tarball installation test of a plain Node.js app.
+#   compat      the oldest supported (and other pinned) library versions, one job per group, each run on the
+#               oldest Node.js its libraries support (installed and built on Node 22): 22.0.0 and 24.0.0 (the floors of `engines`), 22.12.0
+#               (Prisma 7) and 22.17.0 (MikroORM 7). Versions come from tests/compat/driver-versions.mjs;
+#               a group names suites only. tests/ci/compat-contract.test.mjs ties them to the manifests.
+#   windows     Node 22: typecheck and unit (no Linux containers: the privacy scanner controls report NOT RUN there).
+#   encoding    Node 22: the live encoding test on MariaDB 10.11 and 11.4 and MySQL 8.0 and 8.4, non-UTF-8 client character sets included. One job, so that the
+#               only new dependency is two more official images pulled the way the others are; a failure on one image does not hide the others.
+#   mysql       Node 22: the whole integration suite on MySQL 8.0 and on MySQL 8.4 (one job each, images pinned by digest), PostgreSQL
+#               and SQLite alongside, through the coverage profile integration-mysql (tests/ci/db-coverage.json).
+# tests/ci/ci-coverage.test.mjs (part of `npm test`) fails if a package, install test or
+# compatibility suite is not run here.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux · Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the private privacy-gate tests read authors, branches and earlier file versions from Git.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Typecheck and build
+        run: npm run typecheck
+      # The privacy gate's pinned Gitleaks and TruffleHog images (SCANNER_IMAGES in scripts/release/privacy.mjs), pulled by
+      # registry digest, their image IDs checked, then tagged as the gate expects; the gate itself never pulls. With
+      # SQLORBIT_PRIVACY_SCANNERS=required the planted-leak controls must run with both scanners or fail.
+      - name: Pinned privacy scanners (by digest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() {
+            docker pull --quiet "$1@$2" > /dev/null
+            id=$(docker image inspect --format '{{.Id}}' "$1@$2")
+            if [ "$id" != "$3" ] && [ "$id" != "$2" ]; then echo "::error::$1@$2 has image ID $id, expected $3"; exit 1; fi
+            docker tag "$1@$2" "$1:$4"
+            echo "$1:$4 = $1@$2 (image $id)"
+          }
+          pin zricethezav/gitleaks sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f sha256:4b81af4c7b4159acfdbbbfede6647bf49b4c9f24dc2a2bbd4581f39d5223fcfa v8.30.1
+          pin trufflesecurity/trufflehog sha256:5dc064868ba7933601b5cbaea6954954d524ddd5dc6222a9667acea70068bf7d sha256:49d6b9258477a154d216a458d5a995cf0a5fa95d1d0773279d76a7c75d4f55ef 3.90.8
+      - name: Unit, security and CI-coverage tests
+        run: npm test
+        env:
+          SQLORBIT_PRIVACY_SCANNERS: required
+      - name: Integration tests (PostgreSQL + MariaDB + SQLite; all nine database integrations)
+        run: npm run test:integration
+      - name: Chromium end-to-end tests
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Clean installation test (NestJS app)
+        run: npm run test:install
+      - name: Dashboard load measurement (informational)
+        run: npm run bench:dashboard
+        env:
+          SO_LOAD_DURATION_MS: '5000'
+      # Blocking: fails on any High/Critical advisory except GHSA-q7qp-rjg7-q26m (multer) while
+      # its assessed dependency path holds; fails if npm audit cannot run or be interpreted.
+      # The accepted advisory is reported as a warning. See SECURITY.md, "Dependency advisories".
+      - name: Dependency security gate
+        run: npm run audit:gate
+
+  standalone:
+    name: Standalone installs · Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Plain Node.js + pg
+        run: npm run test:standalone
+      - name: Plain Node.js + Knex
+        run: npm run test:standalone:knex
+      - name: Plain Node.js + Sequelize
+        run: npm run test:standalone:sequelize
+      - name: Plain Node.js + MikroORM
+        run: npm run test:standalone:mikro-orm
+      - name: Plain Node.js + Prisma
+        run: npm run test:standalone:prisma
+      - name: Plain Node.js + Drizzle
+        run: npm run test:standalone:drizzle
+      - name: Plain Node.js + Kysely
+        run: npm run test:standalone:kysely
+      - name: Packed packages, README examples (PostgreSQL + MariaDB)
+        run: npm run test:packages
+
+  compat:
+    name: Compat · ${{ matrix.group }} · Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: TypeORM, pg, mysql2, Knex, Sequelize
+            node: '22.0.0'
+            typeorm: true
+            suites: pg mysql2 knex sequelize
+          - group: MikroORM 6 and 7
+            node: '22.17.0'
+            suites: mikro-orm
+          - group: Prisma 6 and 7
+            node: '22.12.0'
+            suites: prisma
+          - group: Drizzle, Kysely and NestJS
+            node: '24.0.0'
+            suites: drizzle kysely nestjs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Install and build with the current Node.js 22: the workspace's own dev dependencies (Prisma 7.10)
+      # refuse to install on older minors. The tests then run on the pinned version.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Build
+        run: npm run build && npm run build:tests
+      - name: Node.js ${{ matrix.node }} for the tests
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --version
+      - name: TypeORM 0.3.31
+        if: matrix.typeorm
+        run: npm run test:compat
+      - name: Library versions (${{ matrix.suites }})
+        run: node tests/support/run-with-databases.mjs node tests/compat/driver-versions.mjs ${{ matrix.suites }}
+
+  encoding:
+    name: Encoding · MariaDB and MySQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run test:encoding
+
+  mysql:
+    name: Integration · MySQL ${{ matrix.mysql }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # The images the MySQL profile was verified on (internal MySQL 8 verification records), pinned by digest.
+        include:
+          - mysql: '8.0'
+            image: mysql@sha256:f37951fc3753a6a22d6c7bf6978c5e5fefcf6f31814d98c582524f98eae52b21
+          - mysql: '8.4'
+            image: mysql@sha256:da906917ca4ace3ba55538b7c2ee97a9bc865ef14a4b6920b021f0249d603f3d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      # Disposable MySQL and PostgreSQL containers with random passwords, published on 127.0.0.1 only; the coverage gate's profile
+      # integration-mysql requires every registered test, and accepts only the registered MariaDB-only skips.
+      - name: Integration tests (PostgreSQL + MySQL + SQLite; coverage profile integration-mysql)
+        run: npm run test:integration:mysql
+        env:
+          SO_TEST_DB_IMAGE: ${{ matrix.image }}
+
+  windows:
+    name: Windows · Node 22
+    runs-on: windows-2022
+    # tests/release/ebsa.test.mjs alone takes about 27 minutes on Windows (measured 2026-11-13: 155 tests, 52 287
+    # git subprocesses at about 28 ms each, 99% of its time); on Linux the whole unit run takes about 5 minutes.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the private privacy-gate tests read authors, branches and earlier file versions from Git.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Typecheck and build
+        run: npm run typecheck
+      - name: Unit, security and CI-coverage tests
+        run: npm test

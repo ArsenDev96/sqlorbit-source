@@ -1,0 +1,47 @@
+{
+  "name": "@sqlorbit/knex",
+  "version": "0.1.0-alpha.1",
+  "description": "Knex.js instrumentation for SQLOrbit: query timing and request attribution from Knex's query events, without patching Knex.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArsenDev96/sqlorbit-source.git",
+    "directory": "packages/knex"
+  },
+  "homepage": "https://github.com/ArsenDev96/sqlorbit-source#readme",
+  "bugs": {
+    "url": "https://github.com/ArsenDev96/sqlorbit-source/issues"
+  },
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "!dist/**/*.tsbuildinfo"
+  ],
+  "engines": {
+    "node": "^22.0.0 || ^24.0.0"
+  },
+  "dependencies": {
+    "@sqlorbit/core": "0.1.0-alpha.1"
+  },
+  "peerDependencies": {
+    "knex": "^3.0.1"
+  },
+  "peerDependenciesMeta": {
+    "knex": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "knex": "3.3.0"
+  }
+}

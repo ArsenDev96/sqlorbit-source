@@ -1,0 +1,53 @@
+{
+  "name": "@sqlorbit/nestjs",
+  "version": "0.1.0-alpha.1",
+  "description": "NestJS (Express platform) integration for SQLOrbit: request correlation middleware and the protected dashboard.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArsenDev96/sqlorbit-source.git",
+    "directory": "packages/nestjs"
+  },
+  "homepage": "https://github.com/ArsenDev96/sqlorbit-source#readme",
+  "bugs": {
+    "url": "https://github.com/ArsenDev96/sqlorbit-source/issues"
+  },
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "!dist/**/*.tsbuildinfo"
+  ],
+  "engines": {
+    "node": "^22.0.0 || ^24.0.0"
+  },
+  "dependencies": {
+    "@sqlorbit/core": "0.1.0-alpha.1",
+    "@sqlorbit/dashboard": "0.1.0-alpha.1",
+    "@sqlorbit/http": "0.1.0-alpha.1"
+  },
+  "peerDependencies": {
+    "@nestjs/common": "^11.0.0",
+    "@nestjs/core": "^11.0.0",
+    "@nestjs/platform-express": "^11.0.0",
+    "reflect-metadata": "^0.1.13 || ^0.2.2",
+    "rxjs": "^7.1.0"
+  },
+  "devDependencies": {
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "@types/express": "^5.0.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  }
+}

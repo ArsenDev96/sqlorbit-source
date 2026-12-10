@@ -1,0 +1,39 @@
+{
+  "name": "@sqlorbit/dashboard",
+  "version": "0.1.0-alpha.1",
+  "description": "Prebuilt static SQLOrbit dashboard (vanilla TypeScript, no runtime dependencies) and a loader for serving it.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArsenDev96/sqlorbit-source.git",
+    "directory": "packages/dashboard"
+  },
+  "homepage": "https://github.com/ArsenDev96/sqlorbit-source#readme",
+  "bugs": {
+    "url": "https://github.com/ArsenDev96/sqlorbit-source/issues"
+  },
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.0.0 || ^24.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

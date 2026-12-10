@@ -1,0 +1,16 @@
+// Prisma 7: the connection comes from the driver adapter in app.js, so the datasource has no URL.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Item {
+  id     Int     @id
+  name   String
+  secret String?
+
+  @@map("pr_item")
+}

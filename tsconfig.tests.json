@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": ".test-build",
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": true,
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "noUncheckedIndexedAccess": false
+  },
+  "include": ["packages/*/test/**/*.ts", "tests/integration/**/*.ts", "tests/perf/**/*.ts", "tests/support/**/*.ts"]
+}

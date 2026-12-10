@@ -1,0 +1,25 @@
+{
+  "name": "sqlorbit-example-plain-node-prisma",
+  "version": "0.0.0",
+  "private": true,
+  "description": "SQLOrbit in a plain Node.js application with Prisma 7 and PostgreSQL (no web framework).",
+  "type": "commonjs",
+  "main": "app.js",
+  "engines": {
+    "node": ">=22.12.0 <23 || ^24.0.0"
+  },
+  "scripts": {
+    "generate": "prisma generate",
+    "start": "node app.js"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "@sqlorbit/core": "0.1.0-alpha.1",
+    "@sqlorbit/http": "0.1.0-alpha.1",
+    "@sqlorbit/prisma": "0.1.0-alpha.1"
+  },
+  "devDependencies": {
+    "prisma": "^7.10.1"
+  }
+}

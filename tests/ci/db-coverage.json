@@ -1,0 +1,165 @@
+{
+  "$comment": "Database-coverage gate (CI-1), read by tests/support/db-coverage.mjs. minExecuted: tests that must run per file; allowSkip: the only skip reasons accepted, as regular expressions. A new database test file must be registered here. Raise a minimum when tests are added; lower it only with a reason in the commit.",
+  "integration": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME",
+      "SO_TEST_PG_HOST",
+      "SO_TEST_PG_NAME"
+    ],
+    "files": {
+      "cross-adapter.test.js": { "minExecuted": 26 },
+      "diagnostic-integrity-live.test.js": { "minExecuted": 7 },
+      "drizzle.test.js": { "minExecuted": 18 },
+      "encoding-live.test.js": { "minExecuted": 26 },
+      "example-app.test.js": { "minExecuted": 15 },
+      "fail-closed-live.test.js": {
+        "minExecuted": 8,
+        "allowSkip": [
+          "^MySQL only: table option SECONDARY_ENGINE; MariaDB runs the IGNORE_BAD_TABLE_OPTIONS tests$"
+        ]
+      },
+      "frameworks.test.js": { "minExecuted": 4 },
+      "k1-adapters-live.test.js": { "minExecuted": 12 },
+      "knex-cancel-live.test.js": { "minExecuted": 3 },
+      "knex.test.js": { "minExecuted": 25 },
+      "kysely.test.js": {
+        "minExecuted": 26,
+        "allowSkip": [
+          "^abort signals are Kysely 0\\.29\\+$"
+        ]
+      },
+      "mikro-orm.test.js": { "minExecuted": 22 },
+      "mysql2.test.js": { "minExecuted": 10 },
+      "pg.test.js": { "minExecuted": 12 },
+      "postgres-xml-names-live.test.js": { "minExecuted": 14 },
+      "prisma.test.js": {
+        "minExecuted": 22,
+        "allowSkip": [
+          "^Prisma 6 compatibility run only"
+        ]
+      },
+      "redaction-differential.test.js": {
+        "minExecuted": 142,
+        "allowSkip": [
+          "^MySQL only: system variable session_track_system_variables; MariaDB runs the default_master_connection tests$"
+        ]
+      },
+      "sequelize.test.js": { "minExecuted": 18 },
+      "sql-mode-live.test.js": { "minExecuted": 5 },
+      "typeorm-hooks.test.js": { "minExecuted": 21 },
+      "unchecked-names-live.test.js": { "minExecuted": 5 }
+    }
+  },
+  "integration-mysql": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME",
+      "SO_TEST_PG_HOST",
+      "SO_TEST_PG_NAME"
+    ],
+    "files": {
+      "cross-adapter.test.js": { "minExecuted": 26 },
+      "diagnostic-integrity-live.test.js": { "minExecuted": 7 },
+      "drizzle.test.js": { "minExecuted": 18 },
+      "encoding-live.test.js": { "minExecuted": 26 },
+      "example-app.test.js": { "minExecuted": 15 },
+      "fail-closed-live.test.js": {
+        "minExecuted": 7,
+        "allowSkip": [
+          "^MariaDB only: sql_mode IGNORE_BAD_TABLE_OPTIONS; MySQL runs the SECONDARY_ENGINE tests$"
+        ]
+      },
+      "frameworks.test.js": { "minExecuted": 4 },
+      "k1-adapters-live.test.js": { "minExecuted": 12 },
+      "knex-cancel-live.test.js": { "minExecuted": 3 },
+      "knex.test.js": {
+        "minExecuted": 24,
+        "allowSkip": [
+          "^MariaDB and PostgreSQL only: MySQL ends a killed SLEEP without an error; the row-lock cancellation test runs on MySQL$"
+        ]
+      },
+      "kysely.test.js": {
+        "minExecuted": 26,
+        "allowSkip": [
+          "^abort signals are Kysely 0\\.29\\+$"
+        ]
+      },
+      "mikro-orm.test.js": { "minExecuted": 22 },
+      "mysql2.test.js": { "minExecuted": 10 },
+      "pg.test.js": { "minExecuted": 12 },
+      "postgres-xml-names-live.test.js": { "minExecuted": 14 },
+      "prisma.test.js": {
+        "minExecuted": 22,
+        "allowSkip": [
+          "^Prisma 6 compatibility run only"
+        ]
+      },
+      "redaction-differential.test.js": {
+        "minExecuted": 142,
+        "allowSkip": [
+          "^MariaDB only: system variable default_master_connection; MySQL runs the session_track_system_variables tests$",
+          "^MariaDB only grammar: (executable comment M!|CREATE OR REPLACE PROCEDURE|SET STATEMENT FOR|BEGIN NOT ATOMIC)$"
+        ]
+      },
+      "sequelize.test.js": { "minExecuted": 18 },
+      "sql-mode-live.test.js": {
+        "minExecuted": 2,
+        "allowSkip": [
+          "^MySQL has no list of its flags to read$",
+          "^MSSQL mode is MariaDB only$"
+        ]
+      },
+      "typeorm-hooks.test.js": { "minExecuted": 21 },
+      "unchecked-names-live.test.js": { "minExecuted": 5 }
+    }
+  },
+  "encoding-mariadb": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME"
+    ],
+    "files": {
+      "encoding-live.test.js": { "minExecuted": 26 },
+      "sql-mode-live.test.js": { "minExecuted": 5 }
+    }
+  },
+  "encoding-mysql": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME"
+    ],
+    "files": {
+      "encoding-live.test.js": { "minExecuted": 26 },
+      "sql-mode-live.test.js": {
+        "minExecuted": 2,
+        "allowSkip": [
+          "^MySQL has no list of its flags to read$",
+          "^MSSQL mode is MariaDB only$"
+        ]
+      }
+    }
+  },
+  "compat": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME",
+      "SO_TEST_PG_HOST",
+      "SO_TEST_PG_NAME"
+    ],
+    "anyFile": {
+      "minExecuted": 1,
+      "allowSkip": [
+        "^abort signals are Kysely 0\\.29\\+$",
+        "^Prisma 6 compatibility run only"
+      ]
+    }
+  },
+  "compat-mariadb": {
+    "requireEnv": [
+      "SO_TEST_DB_HOST",
+      "SO_TEST_DB_NAME"
+    ],
+    "anyFile": { "minExecuted": 1 }
+  }
+}

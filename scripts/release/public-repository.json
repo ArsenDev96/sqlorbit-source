@@ -1,0 +1,7 @@
+{
+  "schema": "sqlorbit-public-repository/1",
+  "status": "VERIFIED",
+  "url": "https://github.com/ArsenDev96/sqlorbit-source",
+  "verifiedOn": "2026-12-02",
+  "note": "VERIFIED by the owner on verifiedOn, at reduced assurance for 0.1.0-alpha.1 (D-2, D-9, G12): the repository exists and is public, issues and private vulnerability reporting are enabled, and the owner's access to its security advisories, notification settings and regular checking of private reports are recorded. Submission by an outside reporter and notification delivery are NOT tested. scripts/release/public-repository.mjs checks every package manifest against this file."
+}

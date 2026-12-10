@@ -1,0 +1,25 @@
+{
+  "name": "sqlorbit-example-nestjs-typeorm-mariadb",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Disposable NestJS + TypeORM + MariaDB app that exercises SQLOrbit (normal, slow, N+1, repeated, failing and concurrent queries).",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "dist/app.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "@sqlorbit/core": "0.1.0-alpha.1",
+    "@sqlorbit/nestjs": "0.1.0-alpha.1",
+    "@sqlorbit/typeorm": "0.1.0-alpha.1",
+    "mysql2": "^3.24.6",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "typeorm": "1.1.2"
+  }
+}
