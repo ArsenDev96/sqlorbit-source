@@ -1,7 +1,9 @@
 /**
- * tests/support/release-state.mjs: the two legitimate states of the release-commit edits (preparation and release)
+ * tests/support/release-state.mjs: the two legitimate states of the release-commit edits (preparation and release,
+ * marked by the approval manifest in the private release commit or by the release binding in the public snapshot)
  * pass, every partial or inconsistent state fails. Synthetic manifests in the system temporary directory; nothing is
- * published, and the presence of a synthetic approval file authorizes nothing (the preflight verifies signatures).
+ * published, and the presence of a synthetic approval or binding file authorizes nothing (the preflight and the
+ * publish step verify signatures).
  */
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { APPROVAL_PATH } from '../../scripts/release/lib.mjs';
+import { BINDING_PATH } from '../../scripts/release/snapshot.mjs';
 import { PREPARATION_VERSION, releaseState } from '../support/release-state.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -18,14 +21,15 @@ after(() => rmSync(work, { recursive: true, force: true }));
 const RELEASE = '0.1.0-alpha.1';
 
 let n = 0;
-/** A checkout with an optional approval file; returns its directory. */
-function checkout(approval) {
+/** A checkout with an optional approval file and an optional release binding; returns its directory. */
+function checkout(approval, binding) {
   const dir = join(work, `c${++n}`);
   mkdirSync(dir, { recursive: true });
-  if (approval !== undefined) {
-    const file = join(dir, ...APPROVAL_PATH.split('/'));
+  for (const [path, content] of [[APPROVAL_PATH, approval], [BINDING_PATH, binding]]) {
+    if (content === undefined) continue;
+    const file = join(dir, ...path.split('/'));
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, typeof approval === 'string' ? approval : JSON.stringify(approval));
+    writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
   }
   return dir;
 }
@@ -37,6 +41,8 @@ const workspace = (version, { isPrivate = true, mutate = () => {} } = {}) =>
     return m;
   });
 const approval = (version = RELEASE) => ({ schema: 'sqlorbit-ebsa-approval/1', release: { version, tag: 'alpha' } });
+/** The fields of a release binding that the release state reads: a synthetic file, never signed or verified here. */
+const binding = (version = RELEASE) => ({ schema: 'sqlorbit-release-binding/3', version, tag: 'alpha' });
 
 describe('release state: the legitimate states', () => {
   it('preparation: no approval manifest, 13 private packages at 0.1.0-alpha.0', () => {
@@ -46,6 +52,10 @@ describe('release state: the legitimate states', () => {
   it('release: the approval manifest, 13 public packages at its version, "private" dropped or false', () => {
     assert.deepEqual(releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, problems: [] });
     assert.deepEqual(releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false, mutate: (m) => (m.private = false) })).problems, []);
+  });
+
+  it('public snapshot: the release binding instead of the approval manifest, 13 public packages at its version', () => {
+    assert.deepEqual(releaseState(checkout(undefined, binding()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, problems: [] });
   });
 
   it('the real repository is in one of them, consistently', () => {
@@ -81,6 +91,19 @@ describe('release state: partial or accidental transitions fail', () => {
     assert.deepEqual(behind.problems, [`@sqlorbit/p3 is at ${PREPARATION_VERSION}, not ${RELEASE}`]);
     const pin = releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false, mutate: (m, i) => i === 5 && (m.dependencies['@sqlorbit/p0'] = `^${RELEASE}`) }));
     assert.deepEqual(pin.problems, [`@sqlorbit/p5 depends on @sqlorbit/p0@^${RELEASE}, not exactly ${RELEASE}`]);
+  });
+
+  it('the public snapshot: a package still private, another version than the binding, both markers, or a malformed binding', () => {
+    const priv = releaseState(checkout(undefined, binding()), workspace(RELEASE, { isPrivate: false, mutate: (m, i) => i === 2 && (m.private = true) }));
+    assert.deepEqual(priv.problems, [`@sqlorbit/p2 is still "private" although ${BINDING_PATH} is present`]);
+    assert.ok(releaseState(checkout(undefined, binding('0.1.0-alpha.2')), workspace(RELEASE, { isPrivate: false })).problems.length >= 13);
+    assert.ok(releaseState(checkout(undefined, binding()), workspace(PREPARATION_VERSION)).problems.length > 13, 'a binding never makes private packages at the preparation version consistent');
+    const both = releaseState(checkout(approval(), binding()), workspace(RELEASE, { isPrivate: false }));
+    assert.deepEqual(both.problems, [`both ${APPROVAL_PATH} and ${BINDING_PATH} are present: the private release commit never carries the binding, and the public snapshot never carries the approval manifest`]);
+    assert.ok(releaseState(checkout(undefined, '{ not json'), workspace(RELEASE, { isPrivate: false })).problems.includes(`${BINDING_PATH} is not valid JSON`));
+    for (const bad of [{}, { version: '0.1.0' }, { release: { version: RELEASE } }]) {
+      assert.ok(releaseState(checkout(undefined, bad), workspace(RELEASE, { isPrivate: false })).problems.includes(`${BINDING_PATH} names no X.Y.Z-alpha.N release version`), JSON.stringify(bad));
+    }
   });
 
   it('a malformed approval manifest, or one without an alpha release version', () => {

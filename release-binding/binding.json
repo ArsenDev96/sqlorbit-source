@@ -3,13 +3,13 @@
   "version": "0.1.0-alpha.1",
   "tag": "alpha",
   "private": {
-    "releaseCommit": "5255d258af90e8edfe316d7d923e964396f94eb6",
-    "releaseTree": "cba03dbe296a0b83e8646af27d76c14a6f1d2046",
-    "candidate": "ab271799bfca4d8be0fc2f8b43df62928a47f154",
-    "approvalManifestSha256": "5bc907649711b69741a5443198597e566edbc0e38482b9fb4c47800f807043bb",
-    "policySha256": "5e852077a1201fb23a9322fa3507607b12ec050212644540786d742b5af48cd3",
-    "releaseCriteriaSha256": "8e419a35aa7013ae7c6b6b076c39d20f05d58d69e67c26bffbb3801205706796",
-    "preflightReportSha256": "aab42041a595b6b157688e3b47a606b6db7748ba1dce061d54e52690bc503e1e",
+    "releaseCommit": "8127b6e1f43c2c8e1a90bab1e580009d213f5a2d",
+    "releaseTree": "8f9da1ea77dc124d93fe9d23dc738d160be6b184",
+    "candidate": "3f15b2834cb79f36743eb950c810c333667813fa",
+    "approvalManifestSha256": "02e4f4037fda3b5b61ba781e2368814843d79f1cdae7e005b3db07c3ab4cef83",
+    "policySha256": "8a9092b49f297e059ba2f3391fc827dcb310fd13cd02532d4c62675d1de4087e",
+    "releaseCriteriaSha256": "3deedd99f81b0ed0637fdaf7f40371f20b8ebac8f21b3b38f06e4a4e266d29a9",
+    "preflightReportSha256": "649804750a36e40d15928d2db59451ad11f9b829b5fa578c432e50bd51a8961b",
     "authorization": {
       "function": "releaseAuthorizationProblems",
       "result": "PASS",
@@ -33,7 +33,7 @@
   },
   "snapshot": {
     "allowlistSha256": "25c1db5a0d26a597a99d8914e5429a72338d25e375a6265d8b1c877d1ffdc0e3",
-    "tree": "47873b2f6b87894eaa9e8ef2bf0abe54d51c9416",
+    "tree": "22758fd698fcdb52a097cc4cf7d27134e793e82a",
     "excluded": [
       "release-binding/"
     ],
@@ -2113,9 +2113,9 @@
       {
         "path": "tests/release/cli.test.mjs",
         "mode": "100644",
-        "blob": "aa56e460371227d10613a197ee19388dfe1832e8",
-        "sha256": "099e9b82949299d2f83cb8f111862973362bae29071525e73bef3dfd928fd72b",
-        "size": 10361
+        "blob": "6f3db67d29d68fe56514ae58052de7b14cceb891",
+        "sha256": "7353d4b4e275f5beab68507a218706d26908001694abdeeb3febdde32bab583a",
+        "size": 13923
       },
       {
         "path": "tests/release/helpers.mjs",
@@ -2141,9 +2141,9 @@
       {
         "path": "tests/release/release-state.test.mjs",
         "mode": "100644",
-        "blob": "02beb8a3c217fe8d73778948f0e4bd888df2b861",
-        "sha256": "b618b2244ffb837914218e7cfb720e15ff03d67345e600b77ebb802dc1491856",
-        "size": 5423
+        "blob": "e2c1a6bea6f05ff588d92b9993046caaeae4e807",
+        "sha256": "47fd8ae1e26ef0aee08670d1869ce241fffc98eca73cc0f0eb55e258374cb220",
+        "size": 7785
       },
       {
         "path": "tests/release/release.test.mjs",
@@ -2295,9 +2295,9 @@
       {
         "path": "tests/support/release-state.mjs",
         "mode": "100644",
-        "blob": "464fd6dbcc3b15f13ec9d6da59a268bdefbd8d05",
-        "sha256": "4506ecd1bee353675d27673217f76ec1092055a9662a2ca626f5b99b341239e4",
-        "size": 2814
+        "blob": "220a7576c823c94b29a20bc2d70845375c45f203",
+        "sha256": "93c3528a0b25c0c223c11e7b7c8d18d159a2156932331a5f8d362d2e4ed69de0",
+        "size": 3823
       },
       {
         "path": "tests/support/run-encoding-matrix.mjs",
@@ -2417,7 +2417,7 @@
     }
   ],
   "build": {
-    "releaseManifestSha256": "d82fe3de71828688bb8aee07c212712b4b183e3a997de0f91f0baab5444095bd",
+    "releaseManifestSha256": "5f535e089d5a08257e570da30a7f6ac6b6b90ddeaf3866d9c9ae378f37cd6660",
     "lockfileSha256": "d973064db9f51b481e432504295aa0bf571c2f62baecc0e66f47ab52eae443a4",
     "toolchain": {
       "node": "v22.22.3",
@@ -2426,10 +2426,10 @@
     }
   },
   "privacy": {
-    "reportSha256": "d742e72e1480cc8497fd9f3945454bff709163f5f27cc35ca87a6ff1277ebeaa",
+    "reportSha256": "f1ecae8996e78d61776fc02442780240d47202b83a7ae46082d9c0bb4ce9d8e5",
     "result": "PASS",
-    "snapshotTree": "47873b2f6b87894eaa9e8ef2bf0abe54d51c9416",
-    "releaseManifestSha256": "d82fe3de71828688bb8aee07c212712b4b183e3a997de0f91f0baab5444095bd",
+    "snapshotTree": "22758fd698fcdb52a097cc4cf7d27134e793e82a",
+    "releaseManifestSha256": "5f535e089d5a08257e570da30a7f6ac6b6b90ddeaf3866d9c9ae378f37cd6660",
     "referencesSha256": "526ce3ced969373eb7be3a27d216dffd2dfdf4b1db5b21521a8d045dedd37958",
     "exceptionsSha256": "1a7333d8409342f14db52d90bcc3f1e5363f779cc719788114533fd55220e4d9",
     "scanners": [
