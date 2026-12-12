@@ -4,7 +4,8 @@
  * hosted-rebuild comparison. The T-numbers are the adversarial cases of the Step 256 prototype verifier.
  *
  * Everything runs against disposable Git repositories in the system temporary directory, with SSH keys generated for
- * the test and Git isolated from the user's configuration. Nothing is published and no registry is contacted. The
+ * the test and Git isolated from the user's configuration. Nothing is published to a real registry: only the hosted
+ * publish-job layout tests contact one, a loopback mock registry in test mode (SQLORBIT_RELEASE_TEST=1). The
  * private preflight cannot pass here, because it needs EBSA-001's signed approval: its passing report is a labelled
  * test fixture (PASSING_REPORT).
  *
@@ -15,7 +16,7 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, integrityOf, sha256Of } from '../../scripts/release/lib.mjs';
@@ -26,7 +27,7 @@ import {
 } from '../../scripts/release/snapshot.mjs';
 import { runPrivacyGate } from '../../scripts/release/privacy.mjs';
 import { DESTINATION_PATH } from '../../scripts/release/public-repository.mjs';
-import { fakeScanners } from './helpers.mjs';
+import { fakeScanners, isolatedNpmEnv, startMockRegistry } from './helpers.mjs';
 import {
   repoRoot, VERSION, work, gitEnv, git, commitAll, write, json, fresh, RELEASE_SCRIPTS, byteOrder, sorted, EBSA_EXCLUDE, A2_PATH, A2_SHA256,
   POLICY_FIXTURE, BASE_ALLOWLIST, allowlistOf, ALLOWLIST, FIXTURE_DESTINATION, sources, tarballName, tarballOf, packDir, keygen, owner, other, signers,
@@ -1312,5 +1313,125 @@ describe('R0: the snapshot directory is compared by its identity on disk (sameDi
     const n = verify(nestedLink);
     rejected(n, 'R0');
     assert.match(detail(n, 'R0'), /not a checkout of its own|not a Git checkout/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+// Regressions from the hosted release runs, in their exact filesystem layout: the checkout of the approved commit as
+// the working directory, the build job's artifact (the tarballs and release-manifest.json) where
+// actions/download-artifact puts it, and each job's command line from release.yml.
+// - Run 48876445241, publish job 150306834512: the artifact was downloaded into the checkout. The public snapshot's
+//   .gitignore ignores *.tgz but not release-manifest.json, so B6 found one untracked file and the publish step refused,
+//   after B8 and B9 had passed.
+// - D-1, run 48846061664: the verify job passed --rebuilt without --tarballs, so B8 was NOT RUN and the job failed
+//   although B9 passed.
+describe('release.yml jobs in the hosted layout: publish --execute (B6) and the verify job (D-1)', () => {
+  const TOKEN = 'fixture-token-hosted-layout';
+  // The checkout of the approved commit. The public snapshot's .gitignore ignores *.tgz; .git/info/exclude gives the
+  // fixture the same rule without changing its committed, bound tree.
+  const checkout = () => clone((d) => writeFileSync(join(d, '.git', 'info', 'exclude'), '*.tgz\n'));
+  // actions/download-artifact of `release-tarballs` to `artifactDir`; returns the digest the build job reports.
+  const download = (artifactDir) => {
+    cpSync(rebuilt, artifactDir, { recursive: true });
+    return sha256Of(readFileSync(join(artifactDir, 'release-manifest.json')));
+  };
+  // The job's environment without the runner's GitHub and SQLOrbit variables, in test mode (loopback registry only).
+  const jobEnv = (base) => {
+    const env = {};
+    for (const [k, v] of Object.entries(base)) if (!/^(GITHUB_|ACTIONS_|SQLORBIT_)/i.test(k)) env[k] = v;
+    return { ...env, SQLORBIT_RELEASE_TEST: '1', SQLORBIT_EBSA_OWNER_SIGNERS: signers };
+  };
+  const status = (dir) => git(dir, 'status', '--porcelain', '--untracked-files=all');
+  // The registry as npm staging left it (EBSA-001 AM-9): each package exists, with only the placeholder 0.0.0-stage as
+  // latest. Each request records the checkout's working tree as it is when the request arrives.
+  const stagedRegistry = async (dir) => {
+    const mock = await startMockRegistry({ token: TOKEN });
+    for (const m of Object.values(sources)) mock.seed(m.name, '0.0.0-stage', tarballOf({ ...m, version: '0.0.0-stage' }), { latest: '0.0.0-stage' });
+    const seen = [];
+    const push = mock.requests.push.bind(mock.requests);
+    Object.defineProperty(mock.requests, 'push', { value: (...rs) => { for (const r of rs) seen.push({ method: r.method, name: r.name, tree: status(dir) }); return push(...rs); } });
+    return { mock, seen };
+  };
+  // The publish step's command line, run from the checkout with the npm CLI. Asynchronous, so that the mock registry in
+  // this process can answer.
+  const publishStep = (dir, manifestArg, manifestSha256, mock) =>
+    new Promise((done) => {
+      const args = [join(dir, 'scripts', 'release', 'release.mjs'), 'publish', '--manifest', manifestArg, '--manifest-sha256', manifestSha256,
+        '--version', VERSION, '--tag', 'alpha', '--commit', S, '--execute', '--report', 'release-report.json', '--registry', mock.base];
+      const child = spawn(process.execPath, args, { cwd: dir, env: jobEnv(isolatedNpmEnv(fresh('npm'), mock, TOKEN)), stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (out += d));
+      child.on('close', (code) => done({ status: code, out }));
+    });
+
+  it('publish, artifact inside the checkout (run 48876445241): refused by B6 on exactly the untracked manifest, after B8 and B9 pass, before any registry request', async () => {
+    const dir = checkout();
+    const digest = download(join(dir, 'release-tarballs'));
+    const { mock } = await stagedRegistry(dir);
+    try {
+      const r = await publishStep(dir, 'release-tarballs/release-manifest.json', digest, mock);
+      assert.equal(r.status, 1, r.out);
+      assert.match(r.out, /not-authorized: publishing refused: release binding B6: files on disk = committed snapshot \(no modified, missing or untracked file\): working tree: \?\? release-tarballs\/release-manifest\.json/);
+      assert.doesNotMatch(r.out, /\?\? release-tarballs\/[^\s;]+\.tgz/, 'the tarballs are ignored, as on the hosted runner');
+      assert.match(r.out, /release binding B8 PASS/);
+      assert.match(r.out, /release binding B9 PASS: .*bit for bit/);
+      assert.equal(mock.requests.length, 0, 'no registry request');
+      for (const m of Object.values(sources)) assert.equal(mock.has(m.name, VERSION), false, m.name);
+      assert.equal(status(dir), '?? release-tarballs/release-manifest.json');
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it('publish, artifact under the runner temp folder (release.yml as fixed): every publication check passes before the first registry request, the checkout stays clean while the registry is used, and the release completes', async () => {
+    const dir = checkout();
+    const artifact = join(fresh('runner-temp'), 'release-tarballs');
+    const digest = download(artifact);
+    const { mock, seen } = await stagedRegistry(dir);
+    try {
+      const r = await publishStep(dir, join(artifact, 'release-manifest.json'), digest, mock);
+      assert.equal(r.status, 0, r.out);
+      assert.doesNotMatch(r.out, /publishing refused|release binding \w+ FAIL/, r.out);
+      const lines = r.out.split(/\r?\n/);
+      const firstPackage = lines.findIndex((l) => /^@sqlorbit\/[a-z-]+: /.test(l));
+      assert.ok(firstPackage > 0, r.out);
+      for (const id of PUBLICATION_CHECKS) {
+        const at = lines.findIndex((l) => l.startsWith(`release binding ${id} PASS`));
+        assert.ok(at >= 0 && at < firstPackage, `${id} PASS before the first registry operation`);
+      }
+      assert.match(r.out, /^release: 2 published; complete$/m);
+      assert.deepEqual(mock.requests.filter((q) => q.method === 'PUT').map((q) => q.name), ['@sqlorbit/core', '@sqlorbit/http']);
+      for (const m of Object.values(sources)) assert.deepEqual(mock.tags(m.name), { latest: '0.0.0-stage', alpha: VERSION }, m.name);
+      assert.ok(seen.some((q) => q.method === 'PUT'));
+      for (const q of seen) assert.equal(q.tree, '', `working tree at ${q.method} ${q.name}`);
+      // Only the step's report is new, written after publication for the next step to upload.
+      assert.equal(status(dir), '?? release-report.json');
+      assert.equal(JSON.parse(readFileSync(join(dir, 'release-report.json'), 'utf8')).complete, true);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it('the verify job on the downloaded artifact: with --tarballs (release.yml as fixed) RESULT: VERIFIED; without it (D-1) B8 is NOT RUN and the job fails', () => {
+    const dir = checkout();
+    const artifact = join(fresh('runner-temp'), 'release-tarballs');
+    download(artifact);
+    const verifyJob = (flags) => {
+      const r = spawnSync(process.execPath, [join(dir, 'scripts', 'release', 'snapshot.mjs'), 'verify', '--snapshot', '.', ...flags, '--rebuilt', artifact,
+        '--expect-version', VERSION, '--expect-tag', 'alpha', '--expect-commit', S], { cwd: dir, encoding: 'utf8', env: jobEnv(process.env) });
+      return { status: r.status, out: `${r.stdout}${r.stderr}` };
+    };
+    const fixed = verifyJob(['--tarballs', artifact]);
+    assert.equal(fixed.status, 0, fixed.out);
+    assert.match(fixed.out, /^RESULT: VERIFIED$/m);
+    for (const id of PUBLICATION_CHECKS) assert.match(fixed.out, new RegExp(`^PASS +${id} +\\[`, 'm'), id);
+    assert.doesNotMatch(fixed.out, /^FAIL /m);
+    const old = verifyJob([]);
+    assert.equal(old.status, 1, old.out);
+    assert.match(old.out, /^NOT RUN B8 /m);
+    assert.match(old.out, /^PASS +B9 +\[/m);
+    assert.match(old.out, /^RESULT: VERIFIED-PARTIAL \(not run: B8\)$/m);
+    assert.equal(status(dir), '');
   });
 });

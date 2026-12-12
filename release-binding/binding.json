@@ -3,13 +3,13 @@
   "version": "0.1.0-alpha.1",
   "tag": "alpha",
   "private": {
-    "releaseCommit": "8127b6e1f43c2c8e1a90bab1e580009d213f5a2d",
-    "releaseTree": "8f9da1ea77dc124d93fe9d23dc738d160be6b184",
-    "candidate": "3f15b2834cb79f36743eb950c810c333667813fa",
-    "approvalManifestSha256": "02e4f4037fda3b5b61ba781e2368814843d79f1cdae7e005b3db07c3ab4cef83",
-    "policySha256": "8a9092b49f297e059ba2f3391fc827dcb310fd13cd02532d4c62675d1de4087e",
-    "releaseCriteriaSha256": "3deedd99f81b0ed0637fdaf7f40371f20b8ebac8f21b3b38f06e4a4e266d29a9",
-    "preflightReportSha256": "649804750a36e40d15928d2db59451ad11f9b829b5fa578c432e50bd51a8961b",
+    "releaseCommit": "10a259b7565bf97fca14a5419aba54bdd2ff366a",
+    "releaseTree": "f1f28a700774806a25a44c17f667c77bd27308f7",
+    "candidate": "c4c28b74e144281c3a7a1b4cba21dd98056dacda",
+    "approvalManifestSha256": "8324cc972eec6199971a943d46e7ca329f6fcf16bc19f009b30e5ebda18a3671",
+    "policySha256": "5eb828ab4e518b5362cf711858766fe6988b3acb2bd86e977ced1b7ec9f77f68",
+    "releaseCriteriaSha256": "9bc34c7892895b9272546154dd3d6ff4dd5779b0225c0d584f8cebe8664adfa7",
+    "preflightReportSha256": "b33eb2c778f06f1bd22b48a6913664ab4506de2ea36dfba10dcc2a3aaac255c4",
     "authorization": {
       "function": "releaseAuthorizationProblems",
       "result": "PASS",
@@ -33,7 +33,7 @@
   },
   "snapshot": {
     "allowlistSha256": "25c1db5a0d26a597a99d8914e5429a72338d25e375a6265d8b1c877d1ffdc0e3",
-    "tree": "22758fd698fcdb52a097cc4cf7d27134e793e82a",
+    "tree": "984377ac700da2260b1d54655cc8f152a12ba422",
     "excluded": [
       "release-binding/"
     ],
@@ -55,9 +55,9 @@
       {
         "path": ".github/workflows/release.yml",
         "mode": "100644",
-        "blob": "374e12bfbda634ecd5e44edd4e6ce2be42dba80f",
-        "sha256": "313e1772e08238d728764a286fde8c578e732a6965b31e9fc18ba00600ae7128",
-        "size": 9624
+        "blob": "c7063defa0e6c4b063ed493b533fe428d532ba8b",
+        "sha256": "fa91c3b77d915a98022036194c06196faaf37ea40e816be6869057ea71ac43ef",
+        "size": 9931
       },
       {
         "path": ".gitignore",
@@ -1777,9 +1777,9 @@
       {
         "path": "tests/ci/release-workflow.test.mjs",
         "mode": "100644",
-        "blob": "26156519c2865969bdf0b7350bf331aee3b51da4",
-        "sha256": "8608105a832e859f6c51d3b1c272baea25a0367d5b73bc3fc03bea2cca02f8a5",
-        "size": 11693
+        "blob": "c31cfde13db111cab103b418af962c8867e42608",
+        "sha256": "a19a603528589a9da007e7cd3acddbe52da7f72eebc1a1889788432293956592",
+        "size": 12852
       },
       {
         "path": "tests/ci/workflow-text.mjs",
@@ -2162,9 +2162,9 @@
       {
         "path": "tests/release/split-release.test.mjs",
         "mode": "100644",
-        "blob": "f761564fb500dd0490f090b927aa3941d8f137af",
-        "sha256": "616338bcddc934810a81c3104bc58005ae5a12034b9d596932f1f4e7df20e826",
-        "size": 95942
+        "blob": "0c71d47c040a54421df7784a1894c1197960c9f9",
+        "sha256": "8dda81af760995a76882f9fb7a0a4f9ae94c60bebcf54bbf5d2dfdabc2da0cfb",
+        "size": 104114
       },
       {
         "path": "tests/security/audit-gate.mjs",
@@ -2417,7 +2417,7 @@
     }
   ],
   "build": {
-    "releaseManifestSha256": "5f535e089d5a08257e570da30a7f6ac6b6b90ddeaf3866d9c9ae378f37cd6660",
+    "releaseManifestSha256": "40e0495da7c2466d1be0c635a8a1a4f81cbbc5d52bd93e4ca00f21b25aaac299",
     "lockfileSha256": "d973064db9f51b481e432504295aa0bf571c2f62baecc0e66f47ab52eae443a4",
     "toolchain": {
       "node": "v22.22.3",
@@ -2426,12 +2426,12 @@
     }
   },
   "privacy": {
-    "reportSha256": "f1ecae8996e78d61776fc02442780240d47202b83a7ae46082d9c0bb4ce9d8e5",
+    "reportSha256": "ec51e723777df5a7d353752eec6a0ec41638996a8a421a6216721246d98c03ea",
     "result": "PASS",
-    "snapshotTree": "22758fd698fcdb52a097cc4cf7d27134e793e82a",
-    "releaseManifestSha256": "5f535e089d5a08257e570da30a7f6ac6b6b90ddeaf3866d9c9ae378f37cd6660",
+    "snapshotTree": "984377ac700da2260b1d54655cc8f152a12ba422",
+    "releaseManifestSha256": "40e0495da7c2466d1be0c635a8a1a4f81cbbc5d52bd93e4ca00f21b25aaac299",
     "referencesSha256": "526ce3ced969373eb7be3a27d216dffd2dfdf4b1db5b21521a8d045dedd37958",
-    "exceptionsSha256": "1a7333d8409342f14db52d90bcc3f1e5363f779cc719788114533fd55220e4d9",
+    "exceptionsSha256": "e9485cd0027e5ef213fd1b382fd2366ee89826bb513e66194cee6ab6945e78a7",
     "scanners": [
       {
         "name": "gate",

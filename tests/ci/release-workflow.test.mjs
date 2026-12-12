@@ -140,10 +140,22 @@ describe('GitHub Actions: release.yml', () => {
     const runs = [...byId.verify.matchAll(/\n {8}run: (.*)/g)].map((m) => m[1]);
     const verifyRun = runs.find((r) => r.startsWith('node scripts/release/snapshot.mjs verify '));
     assert.ok(verifyRun, 'the verify job runs snapshot.mjs verify');
-    for (const flag of ['--snapshot .', '--rebuilt "$RUNNER_TEMP/release-tarballs"', '--expect-version "$VERSION"', '--expect-tag alpha', '--expect-commit "$COMMIT"']) assert.ok(verifyRun.includes(flag), `verify runs with ${flag}`);
+    // D-1 (run 48846061664): without --tarballs, B8 is NOT RUN, the result is VERIFIED-PARTIAL and the job fails even when
+    // B9 passes. The build job's artifact is both the tarballs to check against the binding (B8) and the hosted rebuild (B9).
+    for (const flag of ['--snapshot .', '--tarballs "$RUNNER_TEMP/release-tarballs"', '--rebuilt "$RUNNER_TEMP/release-tarballs"', '--expect-version "$VERSION"', '--expect-tag alpha', '--expect-commit "$COMMIT"']) assert.ok(verifyRun.includes(flag), `verify runs with ${flag}`);
     assert.doesNotMatch(verifyRun, /--allow-partial/, 'the hosted rebuild is mandatory here: a partial result fails the job');
     assert.match(byId.verify, /\n {8}if: \$\{\{ hashFiles\('release-binding\/binding\.json'\) != '' \}\}\n {8}env:/);
     assert.match(byId.verify, /\n {8}if: \$\{\{ hashFiles\('release-binding\/binding\.json'\) == '' \}\}\n {8}run: echo /);
+  });
+
+  it('every job that verifies the release binding downloads the build artifact outside its checkout (B6; run 48876445241)', () => {
+    // B6 refuses any file in the working tree that is not committed; .gitignore covers *.tgz, not release-manifest.json.
+    for (const id of ['verify', 'publish']) {
+      const paths = [...byId[id].matchAll(/uses: actions\/download-artifact@[^\n]+\n {8}with:\n {10}name: ([^\n]+)\n {10}path: ([^\n]+)\n/g)].map((m) => `${m[1]} -> ${m[2]}`);
+      assert.deepEqual(paths, ['release-tarballs -> ${{ runner.temp }}/release-tarballs'], id);
+    }
+    const publishRun = [...byId.publish.matchAll(/\n {8}run: (.*)/g)].map((m) => m[1]).find((r) => r.startsWith('node scripts/release/release.mjs publish '));
+    assert.ok(publishRun?.includes('--manifest "$RUNNER_TEMP/release-tarballs/release-manifest.json" '), publishRun);
   });
 
   it('split release: publishing from a release binding is a reviewed switch (A2 rule 10); the private suite ties it to the adopted amendment', async () => {
