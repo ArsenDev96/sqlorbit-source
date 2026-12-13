@@ -8,9 +8,10 @@ the protected dashboard API. It has no runtime dependencies.
 SQLOrbit is a development-first diagnostic tool for Node.js: it is on by default only when
 `NODE_ENV` is `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is published under the npm dist-tag `alpha`. APIs and defaults may change between
-> alpha versions: add `@0.1.0-alpha.1` to each `@sqlorbit/*` name in the commands below, and use the same
-> version for all of them.
+> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
+> point to it today; that will change once later versions ship. APIs and defaults may change between
+> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> version for every `@sqlorbit/*` package.
 
 ## Install
 
@@ -19,7 +20,7 @@ You always install core together with one database integration, and usually with
 dashboard:
 
 ```bash
-npm install @sqlorbit/core @sqlorbit/http @sqlorbit/pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/pg@0.1.0-alpha.1
 ```
 
 | Requirement | Version |

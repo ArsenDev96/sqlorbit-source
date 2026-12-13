@@ -10,14 +10,15 @@ nothing in Drizzle.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is published under the npm dist-tag `alpha`. APIs and defaults may change between
-> alpha versions: add `@0.1.0-alpha.1` to each `@sqlorbit/*` name in the commands below, and use the same
-> version for all of them.
+> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
+> point to it today; that will change once later versions ship. APIs and defaults may change between
+> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install @sqlorbit/core @sqlorbit/http @sqlorbit/drizzle drizzle-orm pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/drizzle@0.1.0-alpha.1 drizzle-orm pg
 ```
 
 Use `mysql2` or `better-sqlite3` instead of `pg` for those drivers. `@sqlorbit/pg` and
@@ -81,6 +82,22 @@ To attribute statements to your application's endpoints, mount the dashboard in 
   before `instrumentDrizzle()`.
 - **Refused:** other Drizzle drivers (postgres.js, Neon, libSQL, D1, PlanetScale, …), with an error
   that names them. Use `$primary` and each replica for `withReplicas()`.
+
+### Capability details
+
+Full = recorded and tested; Partial = recorded with the limitation stated; Unsupported = not recorded.
+
+| Capability | node-postgres (`pg`) | mysql2 | better-sqlite3 |
+|---|---|---|---|
+| Query builders, relational queries, `db.execute()` / `sql`, `.prepare()` | Full | Full (relational queries on MariaDB need Drizzle's `mode: 'planetscale'` in 0.45; 1.0 untested there) | Full |
+| Duration | Full: per statement, from `client.query` to its result (pg's row parsing included; pool wait and Drizzle's result mapping excluded) | Full: per statement, mysql2's tracing events (pool wait and Drizzle's mapping excluded) | Full: per statement, the synchronous `run` / `get` / `all` call (SQLite execution and row conversion); statement compilation excluded, a compile failure recorded with its compile time |
+| Error classification (no driver message stored) | Full: SQLSTATE | Full: errno / code | Partial: SQLite result code; `SQLITE_ERROR` (syntax error and missing table alike) stays "unknown" |
+| Request correlation | Full (async context; pool checkouts keep the caller's request) | Full (same) | Full (synchronous: always the caller's) |
+| Transactions | Full: `BEGIN`, statements, savepoints, `COMMIT` / `ROLLBACK` | Full: same | Partial: statements and savepoints; not `BEGIN` / `COMMIT` / `ROLLBACK` (run inside better-sqlite3) |
+| N+1 / repeated statements | Full | Full | Full |
+| Scope | Full: only the pool or client in `db.$client` | Partial: mysql2 tracing is process-wide, every mysql2 connection is recorded (`filter` option) | Full: that `Database`; statements prepared before `instrumentDrizzle()` are not recorded |
+| With other SQLOrbit adapters | `@sqlorbit/pg` on the same pool: shared, each statement once | `@sqlorbit/mysql2`: shared, once; refused next to `@sqlorbit/mikro-orm` (MySQL) or a mysql2-based Prisma adapter | — |
+| Unsupported | other Drizzle drivers (postgres.js, Neon, Vercel Postgres, PGlite, libSQL / Turso, D1, Bun, Expo / op-sqlite, sql.js, `node:sqlite`, PlanetScale and TiDB serverless, AWS Data API, Gel, SingleStore, MSSQL, CockroachDB, the proxy drivers), `withReplicas()` (instrument `$primary` and each replica), Drizzle cache hits (nothing is sent) | streaming (`.iterator()`) untested | `iterate()`, `exec()`, `pragma()` |
 
 More: [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/LIMITATIONS.md).
 

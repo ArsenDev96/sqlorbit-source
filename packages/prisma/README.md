@@ -10,19 +10,23 @@ requests started each operation.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is published under the npm dist-tag `alpha`. APIs and defaults may change between
-> alpha versions: add `@0.1.0-alpha.1` to each `@sqlorbit/*` name in the commands below, and use the same
-> version for all of them.
+> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
+> point to it today; that will change once later versions ship. APIs and defaults may change between
+> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install @sqlorbit/core @sqlorbit/http @sqlorbit/prisma @prisma/client @prisma/adapter-pg
-npm install --save-dev prisma
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/prisma@0.1.0-alpha.1 @prisma/client @prisma/adapter-pg
+npm install --save-dev prisma@7.10.1
 ```
 
 Use `@prisma/adapter-mariadb` for MariaDB/MySQL. Pin Prisma's version: npm's `latest` tag for
-`prisma` may point at a newer major, which is not supported.
+`prisma` may point at a newer major, which is not supported (at the time of writing it is a Prisma 8
+release candidate, whose `prisma generate` refuses Prisma 7 projects). The schema needs the
+`prisma-client-js` generator; a complete schema is in
+[examples/plain-node-prisma](https://github.com/ArsenDev96/sqlorbit-source/tree/main/examples/plain-node-prisma).
 
 | Requirement | Version |
 |---|---|
@@ -88,6 +92,19 @@ SQLOrbit measures **SQL statements**, not Prisma operations: a `findMany` with `
   (Rust) engine.
 - `@sqlorbit/pg` on the pool you give `PrismaPg`, with the same SQLOrbit instance: each statement is
   recorded once.
+
+### Capability details
+
+| Capability | Prisma 7, Prisma 6 with `engineType = "client"` | Prisma 6 default (Rust) engine with a driver adapter |
+|---|---|---|
+| SQL capture | every statement sent through the adapter's `queryRaw` / `executeRaw`: model operations, relation loads, nested writes, `$queryRaw` / `$executeRaw` (and `Unsafe`), `createMany`, upserts; SQL with placeholders | same (tested) |
+| Duration | per statement, `performance.now()` around the adapter call: database round trip, plus the adapter's argument and result conversion, plus **pool wait** for statements outside a transaction | same mechanism (untested) |
+| Error classification | from the database code in Prisma's `DriverAdapterError` (PostgreSQL SQLSTATE, MySQL/MariaDB errno); no driver message stored | same mechanism (untested) |
+| Request correlation | yes, from the async context; statements Prisma batches across requests in one turn are recorded **without a request** rather than guessed (one narrow residual case: LIMITATIONS.md) | **none**: the engine calls the adapter without the caller's async context |
+| Transactions | interactive and batch: their statements and `COMMIT` / `ROLLBACK`, attributed to the request that started the transaction; **not** `BEGIN`, `SET TRANSACTION ISOLATION LEVEL` or savepoint statements | statements without a request (untested in detail) |
+| N+1 / repeated statements | yes (per request) | no (needs a request) |
+| Duplicate instrumentation | `@sqlorbit/pg` on the pool you pass to `PrismaPg`, same SQLOrbit: each statement recorded once, by `@sqlorbit/pg`, with Prisma's attribution; `@sqlorbit/mysql2` cannot see `@prisma/adapter-mariadb` (it uses the `mariadb` driver) | same mechanism (untested) |
+| Not supported | Prisma without a driver adapter (the Rust engine's own connections), MongoDB, Prisma Accelerate / Data Proxy, `$on('query')`-only setups, Prisma 8 | — |
 
 More: [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/LIMITATIONS.md).
 

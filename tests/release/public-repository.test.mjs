@@ -46,7 +46,7 @@ describe('the committed destination', () => {
   it('the command reports the manifests consistent, and refuses the candidate with --release', () => {
     const plain = spawnSync(process.execPath, [SCRIPT, 'check'], { encoding: 'utf8' });
     assert.equal(plain.status, 0, `${plain.stdout}${plain.stderr}`);
-    assert.match(plain.stdout, /manifests: 13; references that depend on the repository existing: \{.*"git-url":14.*"issues":13/);
+    assert.match(plain.stdout, /manifests: 13; references that depend on the repository existing: \{.*"git-url":14.*"issues":14/);
     assert.match(plain.stdout, /check: consistent/);
     const release = spawnSync(process.execPath, [SCRIPT, 'check', '--release'], { encoding: 'utf8' });
     if (committed.status === 'VERIFIED') {

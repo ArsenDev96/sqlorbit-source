@@ -844,10 +844,13 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
     framework suites run only with the workspace versions.
   - **CI, Windows, Node 22:** typecheck and unit tests only. The database suites were also run on
     Windows by hand during development; that is not repeated by CI.
-  - **GitHub-hosted CI status (2026-11-16):** the jobs above are defined in `.github/workflows/ci.yml`,
-    but none of them has run since 2026-11-13; the last successful
-    hosted run was on an earlier development commit. Its `mysql` job (the integration suite on MySQL 8.0 and 8.4) was added
-    after that run and has never run.
+  - **GitHub-hosted CI status (updated 2026-12-13):** the jobs above are defined in
+    `.github/workflows/ci.yml`. All 12 jobs, including the `mysql` jobs (the integration suite on
+    MySQL 8.0 and 8.4) and the encoding test on MariaDB and MySQL, passed on the published
+    0.1.0-alpha.1 snapshot, commit `6da6534`, on 2026-12-12
+    ([run 49013007860](https://github.com/ArsenDev96/sqlorbit-source/actions/runs/49013007860)).
+    *(On 2026-11-16 this item read that none of the jobs had run since 2026-11-13 and that the
+    `mysql` job had never run.)*
   - **Self-hosted Linux runner, Node 22 (since 2026-11, pushes to the project's development branches
     only; `.github/workflows/self-hosted-*.yml`):** six read-only workflows, all successful on
     an earlier development commit: typecheck, unit and integration suites with MariaDB 11.4 and PostgreSQL 17; the four

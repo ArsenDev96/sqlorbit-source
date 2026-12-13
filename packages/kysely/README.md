@@ -9,14 +9,15 @@ Kysely's driver runs it; your plugins, `log` option, driver and pool are not cha
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is published under the npm dist-tag `alpha`. APIs and defaults may change between
-> alpha versions: add `@0.1.0-alpha.1` to each `@sqlorbit/*` name in the commands below, and use the same
-> version for all of them.
+> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
+> point to it today; that will change once later versions ship. APIs and defaults may change between
+> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install @sqlorbit/core @sqlorbit/http @sqlorbit/kysely kysely pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/kysely@0.1.0-alpha.1 kysely pg
 ```
 
 Use `mysql2` or `better-sqlite3` instead of `pg` for those dialects.
@@ -82,6 +83,23 @@ To attribute statements to your application's endpoints, mount the dashboard in 
   `executeQuery` (cancellation helpers).
 - With `@sqlorbit/pg`, `@sqlorbit/mysql2` or `@sqlorbit/drizzle` on the same connections and SQLOrbit
   instance, each statement is recorded once.
+
+### Capability details
+
+Full = recorded and tested; Partial = recorded with the limitation stated; Unsupported = not recorded.
+
+| Capability | `PostgresDialect` (pg) | `MysqlDialect` (mysql2) | `SqliteDialect` (better-sqlite3) |
+|---|---|---|---|
+| Query builders, `sql` templates, joins, writes, `executeTakeFirst`, plugins applied | Full | Full | Full |
+| Duration | Full: per statement on its connection (pg round trip and Kysely's result shaping); pool wait excluded | Full: same | Full: same (Kysely's single-connection queue excluded) |
+| Streams (`.stream()`) | Partial: recorded once, from the first read until the stream ends, fails or the consumer stops, so the time the application spends between chunks is included (needs `cursor` in the dialect config, as Kysely requires) | Partial: same | Partial: same |
+| Errors (same error object, no driver message stored) | Full: SQLSTATE | Full: errno / code | Partial: SQLite result code; `SQLITE_ERROR` (syntax error and missing table alike) stays "unknown" |
+| Transactions | Full: `begin` / `commit` / `rollback` and savepoints of `transaction()` and `startTransaction()` | Full: same | Full: same |
+| Cancellation (Kysely 0.29 `signal`) | Partial: the statement is recorded when the driver settles: cancelled with `'cancel query'` it fails with the database's code (`57014`, "timeout"); Kysely's control query on its own connection is not recorded | untested | untested |
+| Request correlation | Full (async context of the `execute()` call) | Full | Full |
+| N+1 / repeated statements | Full | Full | Full |
+| With other SQLOrbit adapters | `@sqlorbit/pg` on the same pool: recorded once, by `@sqlorbit/pg` (a cursor stream stays Kysely's) | `@sqlorbit/mysql2`: recorded once, by `@sqlorbit/mysql2`, with Kysely's placeholder SQL | `@sqlorbit/drizzle` on the same `Database`: recorded once (`iterate()` streams stay Kysely's) |
+| Unsupported | `MssqlDialect`, dialects whose adapter is not Kysely's PostgreSQL, MySQL or SQLite adapter (refused with an error); `new Kysely({ executor })`; queries Kysely's drivers send outside `executeQuery` (pg `select pg_backend_pid()` and MySQL `select connection_id()` for cancellation, MSSQL transaction control) | | |
 
 More: [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/LIMITATIONS.md).
 

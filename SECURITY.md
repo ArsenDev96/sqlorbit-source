@@ -656,7 +656,8 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   Only PostgreSQL, MySQL/MariaDB and SQLite are verified against real servers; SQLCipher in evidence scripts rather than in CI.
   MySQL 8.0 and 8.4: the integration and encoding suites passed on the project's self-hosted CI runner
   (two self-hosted workflows, which are not published, 2026-11-15); the
-  GitHub-hosted MySQL jobs in `ci.yml` have never run, and no GitHub-hosted job has run since 2026-11-13.
+  GitHub-hosted MySQL jobs in `ci.yml` passed on the published 0.1.0-alpha.1 snapshot (commit `6da6534`,
+  2026-12-12; until then they had never run).
   MariaDB 11.4 remains the supported MySQL-protocol server
   (the release criteria, an internal record, section 4). *(Updated 2026-11-17; this sentence previously read "MySQL and SQLCipher
   in evidence scripts rather than in CI".)*

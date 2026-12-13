@@ -11,9 +11,10 @@ framework, no NestJS. It has endpoints that produce what the dashboard should sh
 | `GET /slow` | a slow query (threshold 100 ms) |
 | `GET /transfer` | queries inside a transaction |
 
-The SQLOrbit packages are not published yet. This application is installed from packed
-tarballs and run against PostgreSQL by `npm run test:standalone:knex`, which is the way to run it
-today. Once published:
+This application installs the published `0.1.0-alpha.1` packages, so it runs outside this
+repository: copy the folder, run `npm install` and start it against PostgreSQL. The
+project's own test, `npm run test:standalone:knex`, installs it from packed tarballs instead. In bash
+(in PowerShell, set each variable with `$env:NAME = '…'` instead of `export`):
 
 ```sh
 npm install
@@ -22,7 +23,8 @@ export SQLORBIT_TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).t
 NODE_ENV=development node app.js
 ```
 
-Open `http://127.0.0.1:<port>/__sqlorbit/` and sign in with the token. With any other
+The app prints `LISTENING <port>` (set `PORT` to choose the port). Open
+`http://127.0.0.1:<port>/__sqlorbit/` and sign in with the token. With any other
 `NODE_ENV`, SQLOrbit stays disabled and the dashboard URL is the application's own 404.
 Ctrl+C shuts down cleanly: `sqlOrbit.close()` removes the Knex listeners, then the server and
 the Knex pool close.

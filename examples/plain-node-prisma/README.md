@@ -25,9 +25,10 @@ requests started operations in each of Prisma's batching windows, so that statem
 across concurrent requests are recorded without a request instead of under the wrong one. Use the
 client returned by `$extends()` everywhere.
 
-The SQLOrbit packages are not published yet. This application is installed from packed tarballs,
-generated and run against PostgreSQL by `npm run test:standalone:prisma`, which is the way to run it
-today. Once published:
+This application installs the published `0.1.0-alpha.1` packages, so it runs outside this
+repository: copy the folder, run `npm install` and `npx prisma generate` and start it against PostgreSQL. The
+project's own test, `npm run test:standalone:prisma`, installs it from packed tarballs instead. In bash
+(in PowerShell, set each variable with `$env:NAME = '…'` instead of `export`):
 
 ```sh
 npm install
@@ -40,7 +41,8 @@ NODE_ENV=development node app.js
 Pin Prisma explicitly: npm's `latest` tag for `prisma` currently points at a Prisma 8 release
 candidate, which SQLOrbit does not support. Prisma 7 needs Node.js 22.12 or later.
 
-Open `http://127.0.0.1:<port>/__sqlorbit/` and sign in with the token. With any other
+The app prints `LISTENING <port>` (set `PORT` to choose the port). Open
+`http://127.0.0.1:<port>/__sqlorbit/` and sign in with the token. With any other
 `NODE_ENV`, SQLOrbit stays disabled, `so.adapter()` returns your adapter unchanged and the
 dashboard URL is the application's own 404. Ctrl+C shuts down cleanly: `sqlOrbit.close()` stops
 recording (it does not disconnect Prisma), then the server closes and `prisma.$disconnect()` ends
