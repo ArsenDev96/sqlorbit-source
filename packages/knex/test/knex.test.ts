@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { getHeapSnapshot } from 'node:v8';
 import { knex, type Knex } from 'knex';
 import { SQLOrbit, SQLOrbitConfigError, type QueryEvent } from '@sqlorbit/core';
 import { instrumentKnex, knexInstrumentationStats, MAX_IN_FLIGHT } from '@sqlorbit/knex';
@@ -339,6 +340,144 @@ describe('@sqlorbit/knex: hand-off to a driver adapter', () => {
       ['SELECT ? AS knex'],
     );
     assert.deepEqual(knexInstrumentationStats(db, lens), { recorded: 1, handedOff: 1, untracked: 0, abandoned: 0 });
+    lens.close();
+    await db.destroy();
+  });
+});
+
+/**
+ * Production readiness milestone M2 (PRD-02, PRD-09): Knex's entries for queries in flight count toward the SQLOrbit-wide
+ * maxPendingQueries, and an entry keeps the hand-off offer (with the SQL text) only until it has expired. Synthetic SQL only.
+ */
+describe('@sqlorbit/knex: M2 pending bound and minimal entries', () => {
+  it('entries count toward maxPendingQueries; a released one is counted and not recorded, the others keep their requests', async () => {
+    const db = makeKnex();
+    const lens = lensFor('test', { maxPendingQueries: 2 });
+    instrumentKnex(db, lens);
+    for (let i = 0; i < 5; i++) db.emit('query', { __knexQueryUid: `stuck-${i}`, sql: 'select 1', bindings: [] });
+    assert.deepEqual([lens.pending.size, lens.store.counters.pendingEvicted], [2, 3]);
+    db.emit('query-response', [], { __knexQueryUid: 'stuck-0', sql: 'select 1', bindings: [] });
+    assert.equal(events(lens).length, 0, 'a released entry is not recorded, as beyond MAX_IN_FLIGHT');
+    db.emit('query-response', [], { __knexQueryUid: 'stuck-4', sql: 'select 1', bindings: [] });
+    assert.equal(events(lens).length, 1);
+    assert.equal(lens.pending.size, 1, 'a completion releases its entry');
+    const request = lens.beginRequest('GET', '/k');
+    await lens.context.run(request, async () => {
+      await db.raw('select 2');
+    });
+    assert.equal(events(lens).at(-1)?.request?.id, request.id);
+    lens.close();
+    assert.equal(lens.pending.size, 0, 'close releases every entry');
+    await db.destroy();
+  });
+
+  it('dispose releases its entries from the bound; another instrumentation keeps its own', async () => {
+    const a = makeKnex();
+    const b = makeKnex();
+    const lens = lensFor();
+    const disposeA = instrumentKnex(a, lens);
+    instrumentKnex(b, lens);
+    for (let i = 0; i < 3; i++) a.emit('query', { __knexQueryUid: `a-${i}`, sql: 'select 1', bindings: [] });
+    b.emit('query', { __knexQueryUid: 'b-0', sql: 'select 1', bindings: [] });
+    assert.equal(lens.pending.size, 4);
+    disposeA();
+    assert.equal(lens.pending.size, 1);
+    lens.close();
+    await Promise.all([a.destroy(), b.destroy()]);
+  });
+
+  it('a query whose completion never arrives keeps no SQL text once its offer expired (before M2 the entry held it)', async () => {
+    const db = makeKnex();
+    const lens = lensFor();
+    instrumentKnex(db, lens);
+    const flat = (s: string): string => Buffer.from(s, 'utf8').toString('utf8');
+    const reverse = (s: string): string => [...s].reverse().join('');
+    const tag = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const reversed = { sql: flat(reverse(`ZQm2knex${tag}`)), control: flat(reverse(`ZQm2kctl${tag}`)) };
+    const control: string[] = [];
+    ((): void => {
+      db.emit('query', { __knexQueryUid: `stuck-${tag}`, sql: flat(`select * from t where note = '${reverse(reversed.sql)}'`), bindings: [] });
+      control.push(flat(reverse(reversed.control)));
+    })();
+    await new Promise((resolve) => setImmediate(resolve));
+    const chunks: Buffer[] = [];
+    for await (const chunk of getHeapSnapshot()) chunks.push(chunk as Buffer);
+    const text = Buffer.concat(chunks).toString('utf8');
+    assert.ok(text.includes(reverse(reversed.control)), 'control: a marker that is still referenced is found');
+    assert.equal(text.includes(reverse(reversed.sql)), false);
+    assert.equal(control.length, 1);
+    lens.close();
+    await db.destroy();
+  });
+
+  it('a driver adapter that takes the offer still makes Knex skip the query (the offer is read before it is dropped)', async () => {
+    const db = makeKnex();
+    const lens = lensFor();
+    instrumentKnex(db, lens);
+    db.client.onDriverQuery = (obj: { sql: string; bindings: unknown }) => {
+      if (obj.sql.includes('taken')) lens.handoff.take(obj.bindings, obj.sql);
+    };
+    await db.raw('select ? as taken', [1]);
+    await db.raw('select ? as kept', [1]);
+    assert.deepEqual(events(lens).map((e) => e.info.sql.includes('kept')), [true]);
+    assert.equal(knexInstrumentationStats(db, lens)?.handedOff, 1);
+    assert.equal(lens.pending.size, 0);
+    lens.close();
+    await db.destroy();
+  });
+});
+
+/**
+ * Production readiness milestone M3 (PRD-03, PRD-04): early sampling keeps no entry for a query of a sampled-out request
+ * (alwaysCaptureSlowAndFailed off), an entry older than maxPendingAgeMs is released and its late completion is not
+ * recorded, and results and errors are unchanged while collection is suspended. Synthetic SQL only.
+ */
+describe('@sqlorbit/knex: M3 early sampling, pending age and suspension', () => {
+  it('a sampled-out request keeps no entry while its queries run; results unchanged; each counted once', async () => {
+    const db = makeKnex();
+    const lens = lensFor('test', { sampleRate: 0, alwaysCaptureSlowAndFailed: false, overload: { enabled: false } });
+    instrumentKnex(db, lens);
+    const request = lens.beginRequest('GET', '/out');
+    const rows = await lens.context.run(request, async () => {
+      const running = db.raw('select ? as v, sleep 30', [1]);
+      await delay(10);
+      assert.equal(lens.pending.size, 0, 'no entry while the query runs');
+      return running;
+    });
+    assert.deepEqual((rows as Array<{ bindings: unknown }>)[0]?.bindings, [1]);
+    assert.deepEqual([events(lens).length, lens.store.counters.sampledOut, lens.pending.size], [0, 1, 0]);
+    lens.close();
+    await db.destroy();
+  });
+
+  it('an entry older than maxPendingAgeMs is released and counted; its late completion is not recorded; other requests are unaffected', async () => {
+    const db = makeKnex();
+    const lens = lensFor('test', { maxPendingAgeMs: 1000, overload: { enabled: false } });
+    instrumentKnex(db, lens);
+    const x = lens.beginRequest('GET', '/x');
+    lens.context.run(x, () => db.emit('query', { __knexQueryUid: 'old-m3', sql: 'select 1', bindings: [] }));
+    lens.pending.expire(Date.now() + 1001);
+    assert.deepEqual([lens.pending.size, lens.store.counters.pendingExpired], [0, 1]);
+    db.emit('query-response', [], { __knexQueryUid: 'old-m3', sql: 'select 1', bindings: [] });
+    assert.equal(events(lens).length, 0);
+    const y = lens.beginRequest('GET', '/y');
+    await lens.context.run(y, async () => {
+      await db.raw('select 2');
+    });
+    assert.deepEqual(events(lens).map((e) => e.request?.id), [y.id]);
+    lens.close();
+    await db.destroy();
+  });
+
+  it('while collection is suspended, results and errors reach the application unchanged and nothing is kept', async () => {
+    const db = makeKnex();
+    const lens = lensFor('test', { overload: { enabled: false } });
+    instrumentKnex(db, lens);
+    for (let i = 0; i < 3; i++) lens.overload.check({ eventLoopDelayMs: 1e6, heapUsedRatio: 0, queriesPerSecond: 0 }, Date.now() + i);
+    const rows = (await db.raw('select ? as v', [7])) as Array<{ bindings: unknown }>;
+    assert.deepEqual(rows[0]?.bindings, [7]);
+    await assert.rejects(db.raw('select fail'), (err: Error & { code?: string }) => err.message.includes('driver says no') && err.code === 'EFAKE');
+    assert.deepEqual([events(lens).length, lens.store.counters.droppedWhileSuspended, lens.pending.size], [0, 2, 0]);
     lens.close();
     await db.destroy();
   });

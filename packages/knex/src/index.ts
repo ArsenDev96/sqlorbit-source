@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { SQLOrbitConfigError, type HandoffOffer, type SQLOrbit, type RequestContext } from '@sqlorbit/core';
+import { SQLOrbitConfigError, type HandoffOffer, type PendingSlot, type SQLOrbit, type RequestContext } from '@sqlorbit/core';
 
 /**
  * Knex.js instrumentation.
@@ -61,11 +61,43 @@ export interface KnexLike {
 /** Queries waiting for their completion event, per instrumentation; the oldest is dropped beyond this. */
 export const MAX_IN_FLIGHT = 1000;
 
-interface InFlight {
-  start: number;
-  startedAt: number;
-  context: RequestContext | undefined;
-  offer: HandoffOffer | undefined;
+/**
+ * One query waiting for its completion event. It keeps the hand-off offer, which carries the SQL text, only until the
+ * offer has expired (the microtask after it was made); from then on only whether a driver adapter took it (M2, PRD-09),
+ * so a query whose completion never arrives keeps no SQL text reachable. Also a slot of the SQLOrbit instance's
+ * pending bound (`maxPendingQueries`): released by it, the query is handled as one dropped beyond MAX_IN_FLIGHT.
+ */
+class InFlight implements PendingSlot {
+  private offer: HandoffOffer | undefined;
+  private taken = false;
+
+  constructor(
+    readonly owner: object,
+    private readonly map: Map<string, InFlight>,
+    private readonly uid: string,
+    readonly start: number,
+    readonly startedAt: number,
+    readonly context: RequestContext | undefined,
+    offer: HandoffOffer | undefined,
+  ) {
+    this.offer = offer;
+    // Queued after the offer's own expiry (QueryHandoff.offer), so no driver adapter can take it any more by then.
+    if (offer) queueMicrotask(() => this.settle());
+  }
+
+  private settle(): void {
+    if (this.offer) this.taken = this.offer.taken;
+    this.offer = undefined;
+  }
+
+  /** Whether a driver adapter took the query over. */
+  get handedOff(): boolean {
+    return this.offer ? this.offer.taken : this.taken;
+  }
+
+  release(): void {
+    if (this.map.get(this.uid) === this) this.map.delete(this.uid);
+  }
 }
 
 interface QueryEventData {
@@ -127,6 +159,8 @@ export function instrumentKnex(knex: KnexLike, lens: SQLOrbit, options: KnexInst
   const engine = (options.engine ?? engineOf(knex)).slice(0, 32);
   const stats: KnexInstrumentationStats = { recorded: 0, handedOff: 0, untracked: 0, abandoned: 0 };
   const inFlight = new Map<string, InFlight>();
+  /** Identifies this instrumentation's entries in the SQLOrbit pending bound. */
+  const owner = {};
   let disposed = false;
 
   const onQuery = (data: unknown): void => {
@@ -140,12 +174,25 @@ export function instrumentKnex(knex: KnexLike, lens: SQLOrbit, options: KnexInst
       }
       // An instance cloned with withUserParams() copies these listeners: the same query arrives twice.
       if (inFlight.has(uid)) return;
+      const context = lens.context.current();
+      if (!lens.wantsTiming(context)) {
+        // Early sampling (M3): nothing about this query can be recorded. No entry, no hand-off offer; its completion finds no entry.
+        // A driver adapter attached as well (pg, mysql2) gets no offer, records the query itself and counts it as sampled out too.
+        lens.store.counters.sampledOut++;
+        return;
+      }
       if (inFlight.size >= MAX_IN_FLIGHT) {
-        const oldest = inFlight.keys().next().value;
-        if (oldest !== undefined) inFlight.delete(oldest);
+        const oldest = inFlight.values().next().value;
+        if (oldest !== undefined) {
+          oldest.release();
+          lens.pending.done(oldest);
+        }
         stats.abandoned++;
       }
-      inFlight.set(uid, { start: performance.now(), startedAt: Date.now(), context: lens.context.current(), offer: lens.handoff.offer(bindings, sql) });
+      const entry = new InFlight(owner, inFlight, uid, performance.now(), Date.now(), context, lens.handoff.offer(bindings, sql));
+      // May release the oldest entry of any adapter first (maxPendingQueries); counted by SQLOrbit as pendingEvicted.
+      lens.pending.admit(entry);
+      inFlight.set(uid, entry);
     } catch {
       // never affect the query
     }
@@ -158,7 +205,8 @@ export function instrumentKnex(knex: KnexLike, lens: SQLOrbit, options: KnexInst
       const entry = uid === undefined ? undefined : inFlight.get(uid);
       if (!entry) return;
       inFlight.delete(uid!);
-      if (entry.offer?.taken) {
+      lens.pending.done(entry);
+      if (entry.handedOff) {
         stats.handedOff++;
         return;
       }
@@ -195,6 +243,7 @@ export function instrumentKnex(knex: KnexLike, lens: SQLOrbit, options: KnexInst
     knex.removeListener('query', onQuery);
     knex.removeListener('query-response', onResponse);
     knex.removeListener('query-error', onError);
+    lens.pending.forget(owner);
     inFlight.clear();
     instrumented.get(knex)?.delete(lens);
   };

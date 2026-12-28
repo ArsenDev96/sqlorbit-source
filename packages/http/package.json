@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/http",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Framework-independent HTTP integration for SQLOrbit: request scopes and the protected dashboard for node:http, Express, Fastify and other Node.js servers.",
   "license": "MIT",
   "repository": {
@@ -31,8 +31,8 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/dashboard": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/dashboard": "0.1.0-alpha.2"
   },
   "devDependencies": {
     "express": "^5.2.1",

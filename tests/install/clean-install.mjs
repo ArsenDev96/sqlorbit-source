@@ -78,7 +78,7 @@ writeFileSync(
         'reflect-metadata': '^0.2.2',
         rxjs: '^7.8.2',
         typeorm: '1.1.2',
-        mysql2: '^3.24.6',
+        mysql2: '^3.27.0',
         '@sqlorbit/core': fileSpec('@sqlorbit/core'),
         '@sqlorbit/dashboard': fileSpec('@sqlorbit/dashboard'),
         '@sqlorbit/typeorm': fileSpec('@sqlorbit/typeorm'),

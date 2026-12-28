@@ -20,8 +20,12 @@ not claimed from them.
   SQLOrbit costs about **2.5–6 % of one core per 1 000 recorded queries/s**.
 - **Disabled SQLOrbit costs nothing measurable**: `record()` 0.01 µs, and the adapters install
   nothing.
-- **Memory is bounded**: with default limits the heap grows by **4–9 MB** until the store is full
-  (5 000 events) and then stays flat, also with a distinct SQL shape per statement (30 000 statements).
+- **Memory is bounded by entry counts and an accounted byte budget**: with default limits and statements of up to 1 KB the heap grows
+  by **4–9 MB** until the store is full (5 000 events) and then stays flat, also with a distinct SQL shape
+  per statement (30 000 statements). Long statements cost more: 5 000 distinct 49 000-character statements
+  grow it by 22.5 MB (233 MB up to 0.1.0-alpha.1, PRD-01; see "Memory"). Since M2 `maxRetainedBytes`
+  (default 32 MiB) bounds the store's *accounted* bytes, an estimate, not the heap or the process's memory;
+  at the other defaults it is never reached.
 - **Overlapping adapters** (a builder and a driver adapter on the same connections, the hand-off
   path) cost about the same as either alone; the hand-off itself is **below 1 µs** per statement.
 - **Dashboard**: an uncached snapshot of a full store takes 5–18 ms on the host's event loop
@@ -298,7 +302,223 @@ Heap after full GC (MB), with retained events / fingerprints in parentheses; 30 
 With default limits the store holds at most 5 000 events, 2 000 request records and 5 000 fingerprints
 (released with their last event); retention costs 4 MB (few shapes) to 9 MB (5 000 distinct 1 KB
 statements) and does not grow after the store is full. No adapter keeps per-query state after
-completion (the Knex adapter caps queries waiting for completion at 1 000).
+completion. Queries waiting for completion (TypeORM, Knex) are capped per runner or instance and, since
+M2, at `maxPendingQueries` (default 10 000) across all adapters together.
+
+Statements longer than `maxQueryLength` (production readiness milestone M1, Windows 11, Node 22.22.3,
+heap after forced GC, median of 3 runs, spread under 0.1 MB): 5 000 distinct 49 000-character
+statements at default limits grow the heap by 22.5 MB, 9.5 MB of it stored SQL text (27.8 MB once a
+snapshot is built); 1 000 distinct 39 000-character statements by 4.7 MB. Up to 0.1.0-alpha.1 the
+stored cut kept the whole normalized statement reachable until a snapshot read it: 233 MB and 38.2 MB
+for the same workloads (PRD-01). The table above used statements shorter than `maxQueryLength` and is
+unaffected.
+
+### Accounted byte budget and pending bound (M2)
+
+Windows 11, Node.js 22.22.3 and 24.22.2, `--expose-gc`; heap growth after forced GC from before the SQLOrbit instance was created, median
+of 3 runs per cell (spread at most 0.05 MB). M1 is the frozen M1-GATE build; M2 the same plus M2. Strings were
+flattened before recording, as a driver delivers them. Node 22 figures:
+
+| Workload | M1 heap MB | M2 heap MB | M2 accounted MB | M2 events kept | Heap in use after one snapshot build, above retained, MB |
+|---|---|---|---|---|---|
+| 5 000 short statements, 20 shapes, defaults | 2.60 | 2.80 | 2.53 | 5 000 | 7.5 |
+| 5 000 distinct 2 000-char statements, defaults | 12.55 | 12.70 | 21.14 | 5 000 | 7.1 |
+| 50 000 distinct short shapes, `maxEvents` 50 000 | 33.58 | 35.60 | 41.56 | 50 000 | 43.7 |
+| 100 000 executions of one shape, `maxEvents` 100 000 | 31.85 | 31.86 | 36.62 | 100 000 | 16.8 |
+| 20 000 distinct 4 000-char, `maxEvents` 100 000, `maxQueryLength` 4 000 | 80.72 | 56.95 | 99.61 | 13 679 | 16.9 |
+| same, `maxRetainedBytes` 16 MiB | 80.71 | 11.71 | 16.00 | 2 197 | 9.6 |
+| budget 4 MiB exhausted, then `reset()` | 20.39 → 0.60 | 3.16 → 0.63 | 4.00 → 0 | 549 | 3.1 |
+| TypeORM, 100 runners × 1 000 starts never completed | 79.96 | 8.89 | 0 | (10 000 pending) | – |
+| TypeORM, 1 runner × 100 000 never completed, `maxPendingPerRunner` 100 000 | 81.63 | 3.22 | 0 | (10 000 pending) | – |
+| same, `maxPendingQueries` 100 000 | 81.63 | 18.93 | 0 | (100 000 pending) | – |
+
+The accounted figure is not the heap: heap/accounted was 0.57–0.87 for these workloads except the first
+(1.11), where fixed structures that are not accounted dominate. The analysis cache is in its own budget
+(also `maxRetainedBytes`). The last column is the heap in use right after one build, without forcing a
+collection: a scavenge during the build lowers it, so it understates what the build allocates and does not
+compare M1 with M2. On Node 24.22.2 it read up to 80 MB for the 50 000-shape workload, and 11.9 MB (M1) against
+52.5 MB (M2) for the single-shape one; a `--trace-gc` run showed a scavenge during the M1 build and none during
+the M2 build, with the heap returning to 45.8 and 45.9 MB after collection. That memory is temporary and in no
+budget. The retained-heap and accounted columns on Node 24.22.2 were within 1.1 MB of Node 22's.
+
+CPU per recorded statement, M2 over M1 (paired, 9 rounds, median and range of the ratio):
+
+| Workload | Node 22.22.3 | Node 24.22.2 |
+|---|---|---|
+| 20 000 short statements in requests of 10 | 1.005 (0.97–1.05) | 1.001 (0.96–1.09) |
+| 2 000 distinct 2 000-char statements | 1.022 (0.96–1.06) | 1.012 (1.00–1.07) |
+| 20 000 distinct short shapes | 1.044 (1.03–1.07) | 1.038 (1.01–1.07) |
+| 20 000 executions of one shape | 1.025 (0.92–1.07) | 0.994 (0.95–1.06) |
+| 3 000 × 4 000 chars over a 1 MiB budget (M2 evicting) | 1.012 (0.98–1.15) | 1.003 (0.91–1.03) |
+| TypeORM before/after pairs, 200-char SQL | 1.134 (1.06–1.18) | 1.085 (1.04–1.13) |
+| TypeORM 3 runners × 2 000 concurrent starts | 1.051 (1.02–1.10) | 1.046 (0.96–1.10) |
+
+The TypeORM pair costs about 1.1–1.7 µs more per statement (13.7–15.6 µs in all, without a database):
+M2 hashes the SQL text to pair a completion with its start instead of keeping the text.
+
+### Sampling, exceptional budget and bounded analysis (M3)
+
+Windows 11, Core i5-12400, Node.js 22.22.3 and 24.22.2, `--expose-gc`. M2 is the frozen M2 build, M3 the same plus M3.
+CPU per offered statement, M3 over M2, paired in one process with the order alternating, 9 rounds, median and range
+of the ratio (absolute medians in ns per statement, M2 → M3, Node 22):
+
+| Workload | ns, Node 22 | Node 22.22.3 | Node 24.22.2 |
+|---|---|---|---|
+| 20 000 short statements in sampled requests of 10 | 7 332 → 7 245 | 0.99 (0.95–1.03) | 0.95 (0.87–1.12) |
+| same, `sampleRate: 0` (fast queries, sampled out) | 227 → 151 | 0.51 (0.28–1.83) | 0.64 (0.40–1.11) |
+| 2 000 distinct 2 000-char statements | 72 823 → 70 735 | 0.98 (0.91–1.03) | 1.00 (0.93–1.04) |
+| 20 000 distinct short shapes | 7 245 → 7 275 | 1.00 (0.94–1.05) | 1.09 (1.07–1.17)\* |
+| 20 000 executions of one shape | 5 451 → 5 292 | 0.97 (0.93–1.03) | 0.93 (0.90–0.96) |
+| failure storm: 20 000 failed, `sampleRate: 0` | 7 337 → 418 | 0.061 (0.04–0.08) | 0.060 (0.04–0.07) |
+| slow storm: 20 000 at 500 ms, `sampleRate: 0` | 7 572 → 373 | 0.050 (0.04–0.06) | 0.056 (0.04–0.08) |
+| TypeORM before/after pairs, sampled | 16 684 → 16 081 | 0.97 (0.88–1.05) | 0.98 (0.90–1.00) |
+| TypeORM pairs, `sampleRate: 0`, `alwaysCaptureSlowAndFailed: false` | 2 972 → 1 249 | 0.42 (0.34–0.61) | 0.65 (0.55–0.71) |
+| TypeORM pairs, `sampleRate: 0`, defaults | 2 822 → 2 906 | 1.05 (0.96–1.11) | 0.98 (0.89–1.34) |
+| TypeORM 3 runners × 2 000 concurrent starts | 25 210 → 24 998 | 0.97 (0.88–1.04) | 0.97 (0.85–1.06) |
+
+\* Re-run alone in two further processes of 15 rounds each: 0.958 (0.87–1.09) and 0.964 (0.92–1.06). The 1.09 is
+attributed to that process's state after the earlier workloads, not to M3; it was not seen on Node 22.
+
+The storms keep the default budget of slow and failed queries from unsampled requests (200 at once, then 100 per
+second) and skip the rest before reading their SQL; M2 normalized and kept every one. The TypeORM M2 cost (a hash
+of the SQL text per start and completion) remains for every query SQLOrbit may record; it is skipped only for
+unsampled requests with `alwaysCaptureSlowAndFailed: false`. Overload checks run once per second outside the
+query path; per statement M3 adds a counter and two field reads.
+
+One analysis build (allocation measured as heap growth with a 1 GiB young generation and no collection during the
+build, confirmed with a `gc` performance observer; one run per cell, `maxAnalysisBytes` at its default):
+
+| Workload | Node 22 M2 → M3, MB | Node 24 M2 → M3, MB | M3 events analyzed / retained |
+|---|---|---|---|
+| defaults, 5 000 events, 200 shapes, requests of 10 | 2.19 → 2.21 | 1.79 → 1.70 | 5 000 / 5 000 |
+| defaults, 5 000 distinct shapes, requests of 10 | 7.75 → 7.80 | 11.62 → 11.73 | 5 000 / 5 000 |
+| 50 000 distinct shapes, `maxEvents` 50 000 (budget 50.8 MB) | 98.96 → 38.65 | 77.40 → 34.02 | 18 064 / 50 000 |
+| 100 000 executions of one shape, `maxEvents` 100 000 (budget 99.6 MB) | 59.48 → 57.08 | 15.75 → 10.52 | 90 608 / 100 000 |
+| 100 000 events in 10 000 requests (budget 107.4 MB) | 37.92 → 19.43 | 10.02 → 23.19 | 79 941 / 100 000 |
+
+Allocation of one build varies with JIT state: an earlier estimate (1.66 KB per distinct event) chose a window of
+31 961 events for the 50.8 MB budget, and that build allocated between 38 and 86 MB in repeated runs. The
+estimate was raised to 2.94 KB per distinct event; nine further runs of the resulting 18 065-event window over
+stores of 40 000 to 80 000 events allocated 30–39 MB. The estimate is a planning figure, not a bound.
+
+### Profiles, restricted capture and collection without a dashboard (M4)
+
+Windows 11, Core i5-12400, Node.js 22.22.3 and 24.22.2, `--expose-gc`, synthetic SQL. One machine; not a production
+qualification (M5).
+
+**M4 against M3, same options** (`overload.enabled: false` on both, since the default changed), CPU per statement,
+paired in one process, order alternating, 9 rounds, median ratio M4/M3 (range):
+
+| Workload | Node 22.22.3 | Node 24.22.2 |
+|---|---|---|
+| 20 000 short statements in sampled requests of 10 | 1.00 (0.95–1.04) | 1.02 (0.83–1.09) |
+| same, `sampleRate: 0` | 0.82 (0.60–1.69) | 1.01 (0.79–1.57) |
+| 2 000 distinct 2 000-char statements | 1.00 (0.98–1.03) | 1.01 (0.98–1.02) |
+| 20 000 executions of one shape | 0.99 (0.94–1.08) | 1.00 (0.90–1.05) |
+| TypeORM before/after pairs, sampled | 1.00 (0.93–1.01) | 1.01 (0.99–1.10) |
+
+No change beyond measurement variation for development configurations.
+
+**Restricted against full capture** (the same instance options otherwise), per recorded statement, 9 rounds:
+
+| Workload | Node 22: full → restricted, ns | ratio | Node 24 ratio | accounted bytes, full → restricted |
+|---|---|---|---|---|
+| 20 000 short statements, 20 shapes | 6 835 → 8 423 | 1.24 | 1.35 | 1 929 620 → 1 928 760 |
+| 2 000 distinct 2 000-char statements | 75 776 → 76 741 | 1.02 | 1.04 | 8 545 780 → 1 644 000 |
+
+A recorded statement under restricted capture costs about 1.6–2.4 µs more: the keyed fingerprint (one HMAC-SHA256 per
+recorded statement, about 1.6 µs on this machine). Retained bytes fall for long statements, since no text is kept.
+
+**Configurations through the `@sqlorbit/http` middleware** (fake request and response objects, no sockets; 5 000
+requests of 10 statements over 20 shapes, one slow statement in every 50th request; 7 rounds; overhead is the median
+time per request minus the no-SQLOrbit run; retained heap is the heap growth after a full collection with the instance
+still referenced, median of 3):
+
+| Configuration | Node 22: µs per request | Node 24 | Retained heap, Node 22 / 24 | Recorded / offered | `coverage.gaps` |
+|---|---|---|---|---|---|
+| development, dashboard served | 75.6 | 82.7 | 2.42 / 2.52 MB | 50 000 / 50 000 | events-evicted, requests-evicted |
+| development, `dashboard: false` | 75.4 | 82.3 | 2.40 / 2.51 MB | 50 000 / 50 000 | same |
+| production profile (restricted, 5 %) | 7.5 | 9.9 | 0.92 / 1.09 MB | 2 460 / 50 000 (Node 22) | sampling, events-evicted, exceptional-skipped |
+| production profile, `sampleRate: 1` | 91.5 | 106.1 | 1.05 / 1.15 MB | 50 000 / 50 000 | events-evicted, requests-evicted |
+
+Serving the dashboard costs nothing per request measurable here; its cost is in serving dashboard requests (see below).
+The production profile's saving comes from sampling: a sampled-out query costs about 0.1 µs before any SQL is read.
+
+**Storm under the production profile** (20 000 failed, or slow, statements in requests of 10, within about one second;
+7 rounds; development defaults for comparison):
+
+| Storm | development, ns per statement (22 / 24) | production profile (22 / 24) | kept by the profile (22 / 24) |
+|---|---|---|---|
+| failed | 7 142 / 7 192 | 791 / 681 | 1 030 / 1 150 (5 % sample plus 50 from the exceptional budget) |
+| slow | 7 360 / 7 226 | 850 / 783 | 1 220 / 1 060 |
+
+**Overload protection under the profile** (on by default there; Node 24.22.2, `overload.queriesPerSecond` lowered to
+100, about 400 statements per second offered for 12 s): suspended at 4 s, resumed at 33.3 s, 2 176 statements dropped
+and counted, as measured for M3.
+
+### Production profile in a NestJS application under load (M5)
+
+A local application, not a production qualification: the NestJS + TypeORM + MariaDB example app (`examples/`), synthetic
+data, NestJS 11.2.8, Express 5.2.1, TypeORM 1.1.2, mysql2 3.24.6, MariaDB 11.4.13 in Docker, Node.js 24.22.2, Windows 11,
+Core i5-12400 (12 threads), load generator and database on the same machine. A seeded request mix (single and multi-query
+reads, writes in transactions, an N+1 endpoint, a slow endpoint, a failing lookup), about 3 queries per request, offered
+open-loop at 900 requests per second (60 % of the no-SQLOrbit saturation), two rounds per configuration in alternating
+order, means shown.
+
+| Configuration | Saturation, req/s | CPU per request at 900 req/s | GC ms per 1 000 requests | Event-loop delay p99 | Heap after GC | p50 / p95 latency |
+|---|---|---|---|---|---|---|
+| A. no SQLOrbit | 1 659 | 0.571 ms | 1.24 | 13.2 ms | 32.1 MiB | 1.19 / 163 ms¹ |
+| B. installed, disabled | 1 699 | 0.559 ms | 1.95 | 10.4 ms | 31.2 MiB | 1.12 / 11.3 ms |
+| C. development defaults | 1 386 | 0.765 ms | 5.02 | 10.7 ms | 32.7 MiB | 1.35 / 12.9 ms |
+| D. production profile | 1 587 | 0.645 ms | 3.15 | 10.6 ms | 31.0 MiB | 1.26 / 12.1 ms |
+
+¹ One round of A had a latency outlier (p95 315 ms); the other round's p95 was 10.8 ms.
+
+Every response matched the expected result in every configuration (about 1.25 million requests, no transport errors).
+Under the profile 4.9–5.0 % of requests were sampled, about 1.2 MB of its 16 MiB budget was used, and the N+1, slow and
+failed-query findings still appeared. Separating the profile's cost (CPU per request at 900 req/s, one round each):
+request tracking alone added 15–28 µs, the TypeORM adapter alone about 50 µs, both about 86 µs; turning
+`alwaysCaptureSlowAndFailed` off saved about 16 µs, and the overload monitor cost nothing measurable.
+
+A 30-minute run of the profile (2 min warm-up, 8 min at 900 req/s, 2 min closed-loop burst with 128 connections at
+about 1 600 req/s and 92 % CPU, 3 min recovery, 15 min at 900 req/s with a forced collection every minute): about
+1.7 million requests, all correct; heap after collection 31.3 → 31.6 MiB over the last 15 minutes; retained bytes at
+most 1.19 MB; collection never suspended. The process exited on its own within 100 ms of `close()` in every run.
+
+### TypeORM and NestJS hot path (M5.1)
+
+An allocation profile of the run above showed that TypeORM creates a new QueryRunner for most repository calls, so the
+adapter's per-runner structures (several `WeakMap` entries and `Map`s per runner) were in effect allocated per query.
+M5.1 keeps one state object per runner, counts executions by the parameters object's number with the first one in plain
+fields (a `Map` only while two are in flight on one runner), computes the text key and length once per completion, and
+registers one listener instead of two for the end of each request in the NestJS middleware. Pairing, attribution and
+the counts are unchanged. Memory allocated per request beyond no SQLOrbit (sampled allocation profile, 27 000
+requests at 900 req/s, collected objects included) fell from about 12.1 KB to about 9.4 KB; two profiles of the same
+uninstrumented build differed by 0.4 KB.
+
+Same application, machine and method as above (Node.js 24.22.2, MariaDB 11.4.13, 900 req/s, two rounds in alternating
+order, means); D5 is the M5 build, D the M5.1 build, run in the same session:
+
+| Configuration | Saturation, req/s | CPU per request at 900 req/s | GC ms per 1 000 requests | Event-loop delay p99 | Heap after GC | p50 / p95 latency |
+|---|---|---|---|---|---|---|
+| A. no SQLOrbit | 1 702 | 0.569 ms | 1.91¹ | 10.4 ms | 32.0 MiB | 1.11 / 10.8 ms |
+| D5. production profile, M5 | 1 605 | 0.644 ms | 3.04 | 10.6 ms | 31.0 MiB | 1.20 / 11.0 ms |
+| D. production profile, M5.1 | 1 617 | 0.621 ms | 2.47 | 10.4 ms | 31.0 MiB | 1.18 / 11.0 ms |
+
+¹ 1.12 and 2.71 in the two rounds.
+
+M5.1 saved about 23 µs of CPU per request (the profile now costs about 52 µs, 9 %, more than no SQLOrbit, against about
+75 µs, 13 %, for the M5 build in the same session) and 19 % of the collection time (2.47 against 3.04 ms per 1 000
+requests; how much of that is above no SQLOrbit is uncertain, given the baseline's own variation); throughput at
+saturation is about 95 % of no SQLOrbit. Every response matched in
+every configuration (about 960 000 requests), and sampling, retained bytes and the N+1, slow and failed-query findings
+were the same for D5 and D. What remains is spread over request tracking (15–28 µs measured in M5), the adapter's
+pairing, and TypeORM's own subscriber dispatch and the routing of the middleware layer, which are outside SQLOrbit.
+
+One indicative round (not two, so not a measurement of record) on Node.js 22.22.3 with TypeORM 0.3.31 and mysql2 3.27.0,
+otherwise the same: the profile cost the same +52 µs per request (1.07 × against Node.js 22's costlier baseline of
+0.697 ms), GC 9.22 against 7.11 ms per 1 000 requests, and throughput at saturation was 92 % of no SQLOrbit (the M5
+build: +84 µs and 91 %). Every response was correct.
 
 ## Dashboard collection
 

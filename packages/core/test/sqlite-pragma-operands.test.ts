@@ -94,11 +94,11 @@ describe('SRC-01-D2: SQLite PRAGMA <value> is a value', () => {
       'PRAGMA wal_checkpoint(PASSIVE)',
       'PRAGMA wal_checkpoint(RESTART)',
       'PRAGMA encoding = UTF8',
-      'PRAGMA recursive_triggers = TRUE',
       'PRAGMA defer_foreign_keys = NO',
       'PRAGMA legacy_alter_table = YES',
     ];
     for (const sql of unchanged) assert.equal(sqlite(sql), sql);
+    assert.equal(sqlite('PRAGMA recursive_triggers = TRUE'), 'PRAGMA recursive_triggers = ?'); // SC-1: a Boolean is a value
   });
 
   it('keeps the object name of schema pragmas (a name, as elsewhere), except double-quoted as before', () => {

@@ -157,6 +157,8 @@ const ui = (() => {
   );
 
   const status = h('div', { class: 'notice', hidden: true, role: 'alert' });
+  // M4: says when the data is a sample or otherwise incomplete, and when SQL text is not retained (restricted capture).
+  const coverage = h('div', { class: 'notice', hidden: true, 'data-testid': 'coverage' });
   // Open on first visit; the choice is remembered per browser.
   const notice = h(
     'details',
@@ -265,10 +267,10 @@ const ui = (() => {
     h('div', { class: 'card' }, h('div', { class: 'filters' }, search, typeSelect, flagSelect, endpointSelect, filterCount), queriesTable),
   );
 
-  const shell = h('main', { class: 'shell' }, status, notice, kpis, secondary, overview, findingsSection, durations, endpointsSection, queriesSection);
+  const shell = h('main', { class: 'shell' }, status, coverage, notice, kpis, secondary, overview, findingsSection, durations, endpointsSection, queriesSection);
   append(app, [topbar, shell]);
   return {
-    topbar, shell, windowMeta, updated, status, kTotal, kSlow, kN1, kErr, secondary, histo, histoTable, timelineCount, timelineP95, timelineTable,
+    topbar, shell, windowMeta, updated, status, coverage, kTotal, kSlow, kN1, kErr, secondary, histo, histoTable, timelineCount, timelineP95, timelineTable,
     problems, findings, findingsMeta, endpointsTable, queriesTable, filterCount, flagSelect, endpointSelect, kpis: [kTotal, kSlow, kN1, kErr],
   };
 })();
@@ -283,9 +285,45 @@ function setFlag(flag: Flag, scroll: boolean): void {
   if (scroll) scrollToId('queries');
 }
 
+/** Fixed text for each coverage gap (M4); the snapshot only ever carries these labels. */
+const GAP_TEXT: Record<string, string> = {
+  sampling: 'only a sample of requests is recorded',
+  'events-evicted': 'older queries were removed to stay within the retention limits',
+  'requests-evicted': 'older request records were removed to stay within the retention limits',
+  oversized: 'some queries were too large to retain',
+  'pending-evicted': 'some queries in flight lost their request (pending-query limit)',
+  'pending-expired': 'some queries in flight lost their request (pending-query age limit)',
+  'exceptional-skipped': 'some slow or failed queries of unsampled requests were not kept (capture budget)',
+  suspended: 'collection is suspended by overload protection now',
+  'dropped-while-suspended': 'queries were not recorded while collection was suspended',
+  'internal-errors': 'some queries could not be recorded (internal error)',
+  'analysis-partial': 'only the newest part of the retained data is analyzed',
+};
+
+function renderCoverage(snap: Snapshot): void {
+  const c = snap.coverage;
+  const restricted = snap.config.capture === 'restricted';
+  clear(ui.coverage);
+  if (!c || (c.complete && !restricted)) {
+    ui.coverage.hidden = true;
+    return;
+  }
+  ui.coverage.hidden = false;
+  if (!c.complete) {
+    const sample = c.sampleRate < 1 ? ` Sample rate: ${Math.round(c.sampleRate * 10000) / 100} %.` : '';
+    append(ui.coverage, [h('strong', {}, 'Incomplete data: '), `${c.gaps.map((g) => GAP_TEXT[g] ?? g).join('; ')}.${sample} Counts are not totals of the application's activity.`]);
+  }
+  if (restricted) {
+    append(ui.coverage, [
+      h('p', {}, h('strong', {}, 'Restricted capture: '), 'SQL text and request paths are not retained. Fingerprints are valid only within this process.'),
+    ]);
+  }
+}
+
 function renderKpis(): void {
   const snap = state.snapshot;
   if (!snap) return;
+  renderCoverage(snap);
   const sm = snap.summary;
   ui.kTotal.value.textContent = fmtInt(sm.totalQueries);
   ui.kTotal.sub.textContent = `${fmtInt(snap.window.retainedFingerprints)} distinct fingerprints`;

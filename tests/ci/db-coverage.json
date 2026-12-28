@@ -8,10 +8,10 @@
       "SO_TEST_PG_NAME"
     ],
     "files": {
-      "cross-adapter.test.js": { "minExecuted": 26 },
+      "cross-adapter.test.js": { "minExecuted": 44 },
       "diagnostic-integrity-live.test.js": { "minExecuted": 7 },
       "drizzle.test.js": { "minExecuted": 18 },
-      "encoding-live.test.js": { "minExecuted": 26 },
+      "encoding-live.test.js": { "minExecuted": 59 },
       "example-app.test.js": { "minExecuted": 15 },
       "fail-closed-live.test.js": {
         "minExecuted": 8,
@@ -31,6 +31,7 @@
       },
       "mikro-orm.test.js": { "minExecuted": 22 },
       "mysql2.test.js": { "minExecuted": 10 },
+      "nestjs-typeorm-modes.test.js": { "minExecuted": 4 },
       "pg.test.js": { "minExecuted": 12 },
       "postgres-xml-names-live.test.js": { "minExecuted": 14 },
       "prisma.test.js": {
@@ -59,10 +60,10 @@
       "SO_TEST_PG_NAME"
     ],
     "files": {
-      "cross-adapter.test.js": { "minExecuted": 26 },
+      "cross-adapter.test.js": { "minExecuted": 44 },
       "diagnostic-integrity-live.test.js": { "minExecuted": 7 },
       "drizzle.test.js": { "minExecuted": 18 },
-      "encoding-live.test.js": { "minExecuted": 26 },
+      "encoding-live.test.js": { "minExecuted": 59 },
       "example-app.test.js": { "minExecuted": 15 },
       "fail-closed-live.test.js": {
         "minExecuted": 7,
@@ -87,6 +88,7 @@
       },
       "mikro-orm.test.js": { "minExecuted": 22 },
       "mysql2.test.js": { "minExecuted": 10 },
+      "nestjs-typeorm-modes.test.js": { "minExecuted": 4 },
       "pg.test.js": { "minExecuted": 12 },
       "postgres-xml-names-live.test.js": { "minExecuted": 14 },
       "prisma.test.js": {
@@ -120,7 +122,7 @@
       "SO_TEST_DB_NAME"
     ],
     "files": {
-      "encoding-live.test.js": { "minExecuted": 26 },
+      "encoding-live.test.js": { "minExecuted": 59 },
       "sql-mode-live.test.js": { "minExecuted": 5 }
     }
   },
@@ -130,7 +132,7 @@
       "SO_TEST_DB_NAME"
     ],
     "files": {
-      "encoding-live.test.js": { "minExecuted": 26 },
+      "encoding-live.test.js": { "minExecuted": 59 },
       "sql-mode-live.test.js": {
         "minExecuted": 2,
         "allowSkip": [
@@ -151,7 +153,9 @@
       "minExecuted": 1,
       "allowSkip": [
         "^abort signals are Kysely 0\\.29\\+$",
-        "^Prisma 6 compatibility run only"
+        "^Prisma 6 compatibility run only",
+        "^Windows drive letters only$",
+        "^needs the workspace link to packages/nestjs; compat runs copy the packages$"
       ]
     }
   },

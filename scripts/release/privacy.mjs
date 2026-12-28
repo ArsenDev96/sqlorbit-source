@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 /**
- * Privacy gate for the public, history-free snapshot of the split release (scripts/release/snapshot.mjs). PREPARED,
- * NOT ADOPTED: the allowlist and any finding exception need the owner's decision (D-6), and publication from a binding
- * stays disabled (SPLIT_PUBLICATION_ENABLED in release.mjs). Ported from the Step 264 prototype: the same rules, the
- * same two secret scanners, and exceptions that name one exact finding each; there is no file, directory or rule
+ * Privacy gate for the public snapshot of a release (scripts/release/snapshot.mjs). The allowlist and every finding
+ * exception need the owner's approval, and exceptions name one exact finding each; there is no file, directory or rule
  * exclusion.
  *
  *   node scripts/release/privacy.mjs scan --snapshot DIR --commit R --allowlist FILE --report FILE
@@ -18,7 +16,9 @@
  *    worktree names) and from the private reference file (--references, default PRIVATE_REFERENCES), which holds
  *    patterns and SHA-256 digests only, never a value.
  * 3. Gitleaks and TruffleHog over the same two directories, offline and without verification, as pinned Docker images
- *    (--scanners docker, the default) or as local executables (--scanners local). Each run must exit with a code that
+ *    (--scanners docker, the default) or as local executables (--scanners local). A docker scanner runs only from the
+ *    image its pin names (SCANNER_PINS: the image ID or registry digest that ci.yml also pins), started by that
+ *    immutable reference; an image whose ID differs is not run, and the scanner is missing. Each run must exit with a code that
  *    agrees with its findings, and must report having scanned exactly the bytes on disk; a missing, crashed or partial
  *    scanner is INCOMPLETE, never a pass. --scanners none runs the rules only, and the result is INCOMPLETE.
  * 4. Exceptions (--exceptions, schema sqlorbit-privacy-exceptions/1): each names one finding by source, rule, path,
@@ -56,6 +56,23 @@ export const REFERENCES_SCHEMA = 'sqlorbit-privacy-references/1';
 export const PRIVATE_REFERENCES = 'scripts/release/privacy-references.private.json';
 /** The scanner images of Steps 264 to 270. A local image is used as it is; nothing is pulled. */
 export const SCANNER_IMAGES = Object.freeze({ gitleaks: 'zricethezav/gitleaks:v8.30.1', trufflehog: 'trufflesecurity/trufflehog:3.90.8' });
+/**
+ * The immutable identity of each scanner image: the registry digest ci.yml pulls ("pin NAME DIGEST IMAGE-ID TAG") and
+ * the image ID it checks. A tag can be moved, so the docker runtime trusts these, not the tag.
+ * tests/ci/privacy-scanner-enforcement.test.mjs keeps ci.yml and these pins equal.
+ */
+export const SCANNER_PINS = Object.freeze({
+  gitleaks: Object.freeze({
+    image: SCANNER_IMAGES.gitleaks,
+    digest: 'sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f',
+    imageId: 'sha256:4b81af4c7b4159acfdbbbfede6647bf49b4c9f24dc2a2bbd4581f39d5223fcfa',
+  }),
+  trufflehog: Object.freeze({
+    image: SCANNER_IMAGES.trufflehog,
+    digest: 'sha256:5dc064868ba7933601b5cbaea6954954d524ddd5dc6222a9667acea70068bf7d',
+    imageId: 'sha256:49d6b9258477a154d216a458d5a995cf0a5fa95d1d0773279d76a7c75d4f55ef',
+  }),
+});
 export const EXIT_CODES = Object.freeze({ PASS: 0, BLOCKED: 1, INCOMPLETE: 2, REFUSED: 2 });
 const SCANNER_TIMEOUT_MS = 10 * 60_000;
 
@@ -399,8 +416,24 @@ const spawnRaw = (program, args) => {
   return { exitCode: r.status, signal: r.signal, error: r.error ? (r.error.code ?? r.error.message) : null, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 };
 
-/** The scanners of a runtime: docker (pinned local images, no network, read-only mount) or local executables. */
-export function scannerRuntime(mode) {
+/**
+ * Why a local image (its `docker image inspect` ID, or null) is not the pinned scanner image `name`, or null. The ID
+ * must be the pinned image ID, or the pinned registry digest (an image store that reports digests as IDs), never a tag.
+ */
+export function pinnedImageProblem(name, id, pins = SCANNER_PINS) {
+  const pin = pins[name];
+  if (!pin) return `no pinned image for ${name}`;
+  if (!id) return `the image ${pin.image} is not present locally (it is never pulled by the gate)`;
+  if (id === pin.imageId || id === pin.digest) return null;
+  return `the image ${pin.image} is ${id}, not the pinned ${pin.imageId}: a tag can be moved, so an unpinned image is not run`;
+}
+
+/**
+ * The scanners of a runtime: docker (pinned local images, no network, read-only mount) or local executables. A docker
+ * scanner runs only from the image whose ID its pin names, and is started by that ID, not by its tag. `pins` is for
+ * the negative tests; the command line always uses SCANNER_PINS.
+ */
+export function scannerRuntime(mode, { pins = SCANNER_PINS } = {}) {
   if (mode === 'none') return Object.fromEntries(['gitleaks', 'trufflehog'].map((name) => [name, { identity: () => ({ runtime: 'none', version: null }), notRun: 'not run (--scanners none)' }]));
   if (mode === 'docker') {
     const docker = dockerProgram();
@@ -422,13 +455,18 @@ export function scannerRuntime(mode) {
         }
         return id;
       };
+      const pin = pins[name];
+      // The verified image, by an immutable reference: its ID, or repository@digest where the store reports the digest.
+      const pinnedRef = () => (imageId() === pin?.imageId ? pin.imageId : `${image.slice(0, image.lastIndexOf(':'))}@${pin?.digest}`);
       return [name, {
         identity: () => ({ runtime: 'docker', version: image.split(':').pop(), image, imageId: daemonProblem() ? null : imageId() }),
-        missing: () => daemonProblem() ?? (imageId() ? null : `the image ${image} is not present locally (it is never pulled by the gate)`),
+        missing: () => daemonProblem() ?? pinnedImageProblem(name, imageId(), pins),
         prefix: '/scan/',
         run: (dir, out) => {
+          const problem = daemonProblem() ?? pinnedImageProblem(name, imageId(), pins);
+          if (problem) return { exitCode: null, signal: null, error: `unpinned: ${problem}`, stdout: '', stderr: '' };
           const mounts = ['-v', `${hostPath(dir)}:/scan:ro`, ...(name === 'gitleaks' ? ['-v', `${hostPath(out)}:/out`] : [])];
-          const raw = spawnRaw(docker, ['run', '--rm', '--network', 'none', ...mounts, image, ...a.args('/scan', '/out')]);
+          const raw = spawnRaw(docker, ['run', '--rm', '--network', 'none', ...mounts, pinnedRef(), ...a.args('/scan', '/out')]);
           return { ...raw, report: name === 'gitleaks' && existsSync(join(out, 'gitleaks.json')) ? readFileSync(join(out, 'gitleaks.json'), 'utf8') : null };
         },
       }];
@@ -628,6 +666,35 @@ export function runScanners({ targets, runtime }) {
     rmSync(scratch, { recursive: true, force: true });
   }
   return { records, found };
+}
+
+/**
+ * Every reason a gate report is not evidence that the real, pinned scanners ran: the gate and both scanners must have
+ * completed, each scanner in the docker runtime, from its pinned image, over every target with bytes scanned. A stand-in
+ * runtime, a local executable, a skipped, missing, failed or partial scanner, or an unpinned image is never such
+ * evidence. This is what SQLORBIT_PRIVACY_SCANNERS=required asks of tests/release/privacy-scanners-real.test.mjs. It is
+ * not part of the gate's result: --scanners local remains a supported local check.
+ */
+export function realScannerProblems(report, pins = SCANNER_PINS) {
+  const problems = [];
+  const records = Array.isArray(report?.scanners) ? report.scanners : [];
+  if (records.map((s) => s?.name).join() !== MANDATORY_SCANNERS.join()) problems.push(`the report must list exactly the scanners ${MANDATORY_SCANNERS.join(', ')}`);
+  for (const name of MANDATORY_SCANNERS) {
+    const s = records.find((x) => x?.name === name);
+    if (!s) continue;
+    if (s.status !== 'completed') problems.push(`${name} is ${s.status}, not completed`);
+    if (name === 'gate') continue;
+    if (s.runtime !== 'docker') problems.push(`${name} ran in the ${JSON.stringify(s.runtime)} runtime, not from its pinned docker image`);
+    else {
+      if (s.image !== pins[name]?.image) problems.push(`${name} ran ${s.image}, not ${pins[name]?.image}`);
+      const p = pinnedImageProblem(name, s.imageId, pins);
+      if (p) problems.push(`${name}: ${p}`);
+    }
+    const targets = Array.isArray(s.targets) ? s.targets : [];
+    if (!targets.length) problems.push(`${name} scanned no target`);
+    for (const t of targets) if (t?.status !== 'completed' || !(t.bytesScanned > 0)) problems.push(`${name} did not complete ${t?.target} with bytes scanned`);
+  }
+  return problems;
 }
 
 // ---------------------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/pg",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "node-postgres (pg) instrumentation for SQLOrbit: per-client query timing without patching pg itself.",
   "license": "MIT",
   "repository": {
@@ -31,7 +31,7 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2"
   },
   "peerDependencies": {
     "pg": "^8.11.0"

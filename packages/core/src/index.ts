@@ -1,6 +1,7 @@
 export * from './types';
-export { SQLOrbit, createSQLOrbit, type SQLOrbitLogger } from './collector';
-export { resolveOptions, matchesAny, ownOptions, ownArray, assertOptionalFunction, SQLOrbitConfigError, MYSQL_CLIENT_ENCODING_REMOVED, type SQLOrbitOptions, type ResolvedOptions } from './options';
+export { SQLOrbit, createSQLOrbit, type SQLOrbitLogger, type ResourceStats } from './collector';
+export { resolveOptions, matchesAny, ownOptions, ownArray, assertOptionalFunction, SQLOrbitConfigError, MYSQL_CLIENT_ENCODING_REMOVED, RETAINED_BYTES_LIMITS, PENDING_QUERIES_LIMITS, PENDING_AGE_LIMITS, EXCEPTIONAL_CAPTURE_LIMITS, OVERLOAD_LIMITS, PRODUCTION_PROFILE_DEFAULTS, defaultRetainedBytes, type SQLOrbitOptions, type ResolvedOptions, type SQLOrbitProfile, type SQLOrbitCapture } from './options';
+export type { DiagnosticCoverage, CoverageGap } from './coverage';
 export { RequestContextTracker, normalizePath } from './context';
 export { QueryHandoff, type HandoffOffer } from './handoff';
 export { AdapterClaims, MYSQL_CLAIM } from './claims';
@@ -18,11 +19,15 @@ export {
 export { errorKind, type ErrorKind } from './errors/safe-log';
 export { hashParameters, countParameters } from './params';
 export { RingBuffer } from './store/ring-buffer';
-export { EventStore, type StoreCounters } from './store/event-store';
+export { EventStore, RETAINED_BYTE_ESTIMATES, largestRecordBytes, type StoreCounters } from './store/event-store';
+export { PendingQueries, pairingKey, type PendingSlot } from './pending';
+export type { CollectionState, CollectionStatus, OverloadSample, OverloadThresholds, SuspensionReason } from './overload';
 export { percentile, summarize, histogram, type DurationSummary, type HistogramBucket } from './analysis/stats';
 export {
   buildSnapshot,
   SNAPSHOT_LIMITS,
+  ANALYSIS_BYTE_ESTIMATES,
+  cachedAnalysisBytes,
   endpointOf,
   type Snapshot,
   type FingerprintStats,
@@ -32,6 +37,7 @@ export {
   type RequestDetails,
   type RequestView,
   type ExecutionView,
+  type PendingView,
 } from './analysis/analyzer';
 export {
   DashboardHandler,

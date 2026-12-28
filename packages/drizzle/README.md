@@ -10,16 +10,21 @@ nothing in Drizzle.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/drizzle@0.1.0-alpha.1 drizzle-orm pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/drizzle@0.1.0-alpha.2 drizzle-orm pg
 ```
+
+> **On MariaDB or MySQL, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values from
+> the SQL it shows, but for connections recorded through this package it is **not established** that this always works on these
+> servers. The security assessment for this version covers only `@sqlorbit/mysql2` used directly, in named configurations.
+> Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Details](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 Use `mysql2` or `better-sqlite3` instead of `pg` for those drivers. `@sqlorbit/pg` and
 `@sqlorbit/mysql2` are installed with `@sqlorbit/drizzle`; the database drivers are not.

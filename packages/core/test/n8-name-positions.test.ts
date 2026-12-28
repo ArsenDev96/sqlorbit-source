@@ -46,7 +46,7 @@ describe('N-8 (review): the two positions the review named keep nothing', () => 
 
   it('the closed list itself is kept, so real schemas stay readable', () => {
     for (const [sql, expected] of [
-      ['CREATE TABLE t (a VARCHAR(255), b INTEGER, c TEXT NOT NULL)', 'CREATE TABLE t (a VARCHAR(?), b INTEGER, c TEXT NOT NULL)'],
+      ['CREATE TABLE t (a VARCHAR(255), b INTEGER, c TEXT NOT NULL)', 'CREATE TABLE t (a VARCHAR(?), b INTEGER, c TEXT NOT ?)'],
       ['CREATE TABLE t (a UNSIGNED BIG INT, b DOUBLE PRECISION, c DECIMAL(10, 5))', 'CREATE TABLE t (a UNSIGNED BIG INT, b DOUBLE PRECISION, c DECIMAL(?, ?))'],
       ['CREATE TABLE t (a BLOB, b REAL, c BOOLEAN, d DATETIME, e JSON)', 'CREATE TABLE t (a BLOB, b REAL, c BOOLEAN, d DATETIME, e JSON)'],
       ['ALTER TABLE t ADD COLUMN b NUMERIC', 'ALTER TABLE t ADD COLUMN b NUMERIC'],

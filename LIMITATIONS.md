@@ -31,10 +31,53 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
     the application, sql.js with the same SQL, or events without a runner): recorded without a request, with
     TypeORM's `executionTime` as the duration (on failure, the time since the latest matching start, a lower
     bound) and counted in `ambiguous`.
-  - A query whose pending entry was evicted by `maxPendingPerRunner`: recorded without a request, with
+  - A query whose pending entry was evicted by `maxPendingPerRunner` or released by `maxPendingQueries`: recorded without a request, with
     TypeORM's `executionTime` (0 on failure, which has none) and counted in `ambiguous`. Queries it cannot be
     told apart from are recorded the same way.
+  - `maxPendingPerRunner` is an integer from 1 to 100 000, default 1 000, per query runner. Any other value,
+    `null` included, throws `SQLOrbitConfigError` from `createSQLOrbitSubscriber()`, `instrumentDataSource()`
+    and `new TypeOrmInstrumentation()`, also while SQLOrbit is disabled. Since M2 the SQLOrbit option
+    `maxPendingQueries` (default 10 000) bounds the pending entries of all runners, DataSources and adapters
+    together (see "Memory"); a start released by it is handled like one evicted here, and counted in the
+    SQLOrbit counter `pendingEvicted` instead of `dropped`. Both bounds count entries; neither is a memory
+    budget, and the maximum is a validation bound, not a value tested as safe for every workload. Since M2 an
+    entry holds no SQL text and no parameter values (PRD-09): a seeded 53-bit hash and the length of the text, a
+    number standing for the parameters object, its start times and its request. Two different statements of
+    equal length in flight on one runner with one parameters pool would pair as one if their hashes collided
+    (the hash is not cryptographic, and is not claimed to resist chosen input). Heap held by 100 000 starts that never complete, 500-character statements with five
+    parameters, after forced garbage collection (Windows 11, Node.js 22.22.3, 3 runs, spread under 0.1 MB):
+    about 19 MB with `maxPendingQueries` raised to 100 000, 3.2 MB at its default (10 000 kept); up to M1 about
+    82 MB on one runner and 80 MB over 100 runners of 1 000, because each entry held its statement and values.
+    Up to M1 there was no bound across runners. Up to 0.1.0-alpha.1 the value was used as given: `NaN` or
+    `Infinity` kept every query that never completed, a larger number up to that many, and 0 or a negative
+    number tracked none (production readiness finding PRD-08).
+  - **Executions in flight per parameters object.** Apart from the pending entries, SQLOrbit counts the
+    executions in flight on each query runner by parameters object: numbers only, no SQL and no values. Some
+    never complete (TypeORM 0.3.31 reports no failure of a better-sqlite3 query). At most
+    `maxPendingPerRunner` numbers, never fewer than 1 000, and one more are kept per runner; past that the
+    oldest is forgotten, and a completion that could belong to it is recorded without a request where it
+    cannot be told apart. The bound is per runner: there is none over all runners. The 0.1.0-alpha.2
+    candidate assessed in December 2026 had no such bound. *(tested, TypeORM 0.3.31 and 1.1.2)*
   - Queries whose start was never seen are recorded without a request (`unpaired`).
+  - **Early sampling (M3).** With `alwaysCaptureSlowAndFailed: false`, a query started in a request that was
+    not sampled keeps no pending entry and no hash of its text: it is counted in flight (by runner and
+    parameters pool, as every start is) and as `sampledOut`, and its completion is recognized from those
+    counts, not from the async context it runs in, and is not recorded. When requests sampled differently
+    share one runner and pool and both a skipped and a tracked start can be the one completing, the
+    completion's own request decides; if that request's context was lost by the driver, it is treated as a
+    tracked one. A tracked start whose entry was released (age, `maxPendingPerRunner`, `maxPendingQueries`)
+    in a pool that also holds a skipped start is counted out as the skipped one: one of the two completions
+    is then recorded without a request instead of the other. Both need one runner shared by requests
+    with different sampling decisions.
+  - **Age limit (M3).** An entry older than `maxPendingAgeMs` (default 15 minutes) is released and counted
+    in `pendingExpired`, like one released by `maxPendingQueries`: the query keeps running, and its
+    completion, if it ever comes, is recorded without a request (`ambiguous`), never paired with another
+    start. A query that legitimately runs longer than the limit therefore loses its request. There is no
+    timer per entry: expired entries are released when a new entry is admitted (by any TypeORM or Knex
+    query of the same SQLOrbit instance) and, only while the overload monitor runs (`overload.enabled`, on
+    with `profile: "production"`, **off by default**), at its once-per-second check. With the monitor off, a
+    process that stops issuing such queries keeps its expired entries, each with its request reference,
+    until the next one starts.
   - **Duplicate completions and failing subscriber callbacks: not supported, and not detected.** The
     application's other TypeORM subscriber callbacks must not throw synchronously or return rejected promises.
     What TypeORM does when one fails depends on its version and driver. Duplicate completions and failing
@@ -120,9 +163,12 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
       (`ambiguous`), never with another query's request, and are not discarded. That means queries with the
       same SQL and no parameters, or with the same reused parameters array; after an eviction, any query of the
       same kind on that runner.
-    - The entry stays until the runner ends, and the SQL text of one such start is kept. MySQL, PostgreSQL and
-      others use a runner per operation or transaction; the sqlite family uses one per DataSource until
-      `destroy()`. Its request reference is dropped after the first ambiguous completion.
+    - The entry stays until the runner ends, unless `maxPendingQueries` or `maxPendingAgeMs` releases it
+      first (see "Age limit" above). Since M2 it holds no SQL text and no parameter values: a seeded hash and
+      the length of the text, a number standing for the parameters object, its start times and, until the
+      first ambiguous completion, its request reference. MySQL, PostgreSQL and others use a runner per
+      operation or transaction; the sqlite family uses one per DataSource until `destroy()`. (Up to
+      0.1.0-alpha.1 the entry kept the start's raw SQL text and parameter values.)
     - A detach then leaves the counting subscriber registered, holding numbers only, until the next attachment,
       `close()`, or a restart followed by an attachment. That next attachment, without a restart, discards one
       later completion for it. **This is a limit of the supported lifecycle:** a detach waits only for queries
@@ -149,15 +195,17 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   replaces `client.query` after SQLOrbit, SQLOrbit's wrapper stays below it (both still work); if it
   patches `pg.Client.prototype.query` after SQLOrbit attached to a client, that client keeps calling
   the method it had at attach time, so attach SQLOrbit after other instrumentation.
-- **mysql2** (`@sqlorbit/mysql2`): supported from mysql2 3.22.0 (`^3.22.0`; tested 3.22.0 and 3.24.6).
-  3.20.0–3.21.x work but are outside the range because of a high-severity advisory
-  (GHSA-3f6p-5ww8-9rcr, cleartext password through an auth-plugin downgrade); versions before 3.20.0
+- **mysql2** (`@sqlorbit/mysql2`): supported from mysql2 3.25.0 (`^3.25.0`). Tested locally: 3.27.0.
+  Not yet tested on 2026-12-24: 3.25.0. Its CI compatibility test is mandatory, and no version is released unless it passes.
+  3.20.0–3.24.6 work but are outside the range because of high-severity advisories
+  (GHSA-f763-mv98-7rv9, SQL injection through `query()` on a server session with `NO_BACKSLASH_ESCAPES`;
+  before 3.22.0 also GHSA-3f6p-5ww8-9rcr, cleartext password through an auth-plugin downgrade); versions before 3.20.0
   publish no events and `instrumentMysql2` refuses them when it can resolve the installed version. It records every mysql2
   connection in the process unless `filter` excludes it. `connection.prepare()` +
   `statement.execute()` and non-query commands are not recorded. For `query()`, mysql2 publishes SQL
   with values already interpolated: a string value containing a quote or backslash is escaped with
   backslashes, which SQLOrbit treats as ambiguous, so such a statement is stored only up to that
-  value. `execute()` publishes the SQL with `?` and is unaffected.
+  value (since mysql2 3.25.0, on a session with `NO_BACKSLASH_ESCAPES`, quotes are doubled instead). `execute()` publishes the SQL with `?` and is unaffected.
 - **Knex** (`@sqlorbit/knex`, Knex 3.0.1–3.3.0 tested): records query-builder and `raw` queries
   of the instrumented instance and its transactions. Not recorded, because Knex gives them no
   identifier or no completion event: Knex's own `BEGIN` / `COMMIT` / `ROLLBACK` / savepoint
@@ -259,7 +307,11 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
     GHSA-3f6p-5ww8-9rcr auth-plugin downgrade, fixed in 3.22.0). Overriding them with npm
     `overrides` is untested. `@mikro-orm/postgresql` 6.6.14 has no advisory. MikroORM 7.0.14 pins
     `mysql2` 3.22.3 (one moderate advisory, GHSA-rgwj-5xj2-c3m3, for `@mikro-orm/mysql` and
-    `@mikro-orm/mariadb`), `kysely` 0.28.17 and `pg` 8.20.0 (none); MikroORM 7.2.5 has none.
+    `@mikro-orm/mariadb`), `kysely` 0.28.17 and `pg` 8.20.0 (none); MikroORM 7.2.5 had none on 2026-10-30.
+    **Since 2026-12-21** every `mysql2` these versions pin (3.20.0, 3.22.3, and 3.24.5 in MikroORM 7.2.5) is also affected by
+    GHSA-f763-mv98-7rv9 (high, SQL injection on servers with `NO_BACKSLASH_ESCAPES`; fixed in 3.25.0). `@mikro-orm/mariadb` 7
+    installs `@mikro-orm/mysql` and with it that driver. SQLOrbit's own workspace overrides it with 3.27.0; the integration
+    suite runs `@mikro-orm/mariadb` that way, and `@mikro-orm/mysql` itself is untested. Prisma's CLI (7.10.1) pins 3.24.4.
 - **Prisma** (`@sqlorbit/prisma`): Prisma 6 from 6.16.0 and Prisma 7 (tested 6.16.0, 6.19.3, 7.0.0
   and 7.10.1), with a SQL driver adapter. SQLOrbit records what Prisma sends through the adapter's
   `queryRaw` / `executeRaw`: one SQL statement per call. The capability matrix is in README.md.
@@ -472,7 +524,7 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   and time queued behind other commands on the same connection, and is affected by load, locks and
   GC pauses. It is not server execution time.
 - **HTTP integrations**: plain `node:http`, Express 5 and Fastify 5 (through `@sqlorbit/http`) and
-  NestJS 11 on the Express platform are tested. Other servers built on `node:http` (Koa, Hapi, NestJS
+  NestJS 10 (from 10.4.17) and 11 on the Express platform are tested. Other servers built on `node:http` (Koa, Hapi, NestJS
   with the Fastify adapter) should work through the raw request/response but are untested. GraphQL
   resolvers are not attributed per field.
 - **Route templates** come from Express's `req.route` at response time, or from `setRoute()` /
@@ -481,7 +533,7 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   template the application reported declared it (`/reset-password/…`); any other segment becomes
   `:param` (`/:param`, `/:param/…`), so unmatched paths under unknown prefixes share one row. Plain
   `node:http` without `setRoute()` reports no templates, so all its requests group under `/:param`. NestJS 11
-  reports its own 404 handler as `/{*path}`.
+  reports its own 404 handler as `/{*path}`, NestJS 10 as `/*`.
 - **Error messages**: the database's own message text is not stored, only a category, a fixed description and
   the code, errno and SQLSTATE when each is a known value (SECURITY.md, "Errors"). Details such as which key was
   duplicated or which table is missing are not shown. Codes SQLOrbit does not list (custom SQLSTATEs, an
@@ -551,11 +603,12 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   - **`ignoreQueries`** matches the normalized SQL, so a pattern on the text of a withheld statement no longer matches it. It matches the label.
   - **Executable comments (MariaDB, MySQL).** A `/*!…*/` or `/*M!…*/` before a statement's head, holding `;`, or holding more than modifier words with visible tokens after it withholds the statement. **mysqldump output is largely withheld for this reason.** `SELECT /*!40001 SQL_NO_CACHE */ a` stays readable, and a comment after the last visible token is dropped. A quote in such a comment still redacts the rest, and the row counts as withheld.
   - **Also reduced in kept statements.** In PostgreSQL storage parameters a word after `=` is `?`. In MariaDB and MySQL a table option keeps a word only from a closed set (`ENGINE = InnoDB`); other values must be literals, or the statement is withheld. `LOAD DATA` keeps its text up to the table name. SQLite column types outside a closed list withhold the statement.
-  - **At raised `maxInputLength`.** At most 100,000 tokens are made from one input. Beyond that it counts as truncated.
+  - **At raised `maxInputLength`.** At most 100,000 tokens are made from one input, those in executable comments included. Beyond that it counts as truncated.
 - **Conditional DDL shows only its name (SRC-01, R-3).** Under `IF NOT EXISTS` or `IF EXISTS` the engine may skip everything it would have checked and still report success, so a bare word there was checked by no one. Whatever follows the name is one `?`: `CREATE TABLE IF NOT EXISTS t ?`, `ALTER TABLE t ADD COLUMN IF NOT EXISTS a ?`. `DROP TABLE IF EXISTS t CASCADE` keeps its closed word. **You lose** the column list of those statements in the dashboard. One held in an executable comment (`CREATE TABLE /*!IF NOT EXISTS*/ t …`) withholds the statement. A column's own `REFERENCES` on MariaDB and MySQL, which both parse and ignore, withholds it too. *(tested on PostgreSQL 17, MariaDB 10.11 and 11.4, MySQL 8.0 and 8.4, SQLite 3.51.3, with the skip branch taken)*
-- **MariaDB and MySQL statements are read up to their first non-ASCII character, always (SRC-01, R-1 and K-1).** SQLOrbit reads characters; the server reads the bytes a driver made of them, in a client character set SQLOrbit cannot see, and that can change during a connection's life in ways no statement shows. Reading past a non-ASCII character without knowing the encoding is what let comment text and string literals reach the dashboard on non-UTF-8 connections, so it is not done, on any connection.
+- **Confidentiality is assessed for a narrow scope only.** SQLOrbit removes values and comments and withholds what it cannot read safely on every connection. For 0.1.0-alpha.2, whether that works is assessed only for `utf8mb4` connections to four image builds of MariaDB 10.11.19 and 11.4.13 and MySQL 8.0.46 and 8.4.13, in the listed SQL modes, through `@sqlorbit/mysql2` with mysql2 3.27.0. The builds, for linux/amd64, are `mariadb@sha256:0d0945c57f75b3a3b9ebe71aedaaad005fa5305054e8fca3d2e42a8c92b43b5e` (MariaDB 10.11.19), `mariadb@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620` (MariaDB 11.4.13), `mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b` (MySQL 8.0.46), `mysql@sha256:76f0358884cb92d9a086d24e5671c38048d3fef40f2588703d73eb55392d6b69` (MySQL 8.4.13). For any other client character set, server version or build, SQL mode, driver version or adapter on these servers it is **not established**. A wider claim, for every client character set, was assessed several times and stayed inconclusive; the scope was narrowed after that. **What to do there:** use `capture: "restricted"`, which keeps no SQL text. On PostgreSQL and SQLite the assessment covers exactly PostgreSQL 17.11 with `pg` 8.23.1, and SQLite 3.53.2 through `better-sqlite3` 12.11.1. For any other version or driver of these two it is not established either, and the advice is the same. The exact scope is in [SECURITY.md](SECURITY.md#sql-confidentiality-protections-and-assurance).
+- **MariaDB and MySQL statements are read up to their first non-ASCII character, always (SRC-01, R-1 and K-1).** SQLOrbit reads characters; the server reads the bytes a driver made of them, in a client character set SQLOrbit cannot see, and that can change during a connection's life in ways no statement shows. Reading past a non-ASCII character without knowing the encoding is what let comment text and string literals reach the dashboard on non-UTF-8 connections, so it is not done, on any connection. This is about the normalization, which makes the text that is kept and shown. While recording is active, the TypeORM integration also reads the whole text, to pair a completion with its start, and keeps only a hash and lengths of it.
   - **What you see.** `SELECT a FROM t WHERE b = 'café' AND c = 1` shows `SELECT a FROM t WHERE b = ? /* rest redacted: encoding not verified */`. The row is marked `text withheld`, and the dashboard says why.
-  - **What you lose on such statements.** The rest of their text; separate rows for statements that differ only after the character (they share one); and the N+1 and repeated-query findings. **What still works.** Counts, timing, slow-query detection, error categories, request attribution and statement type. Statements in ASCII lose nothing, on any connection, apart from this: a SET statement that contains `[ \ ] ^ { } ~` is recorded as `SET ?`, whatever the connection's character set, and so is a SET statement in which reading stops. **You lose** the variable names and the shape of such statements, which are rare. On a swe7 connection, other statements with those characters can be displayed and grouped differently from the server's reading (see SECURITY.md).
+  - **What you lose on such statements.** The rest of their text; separate rows for statements that differ only after the character (they share one); and the N+1 and repeated-query findings. **What still works.** Counts, timing, slow-query detection, error categories, request attribution and statement type. Statements in ASCII lose nothing, on any connection, apart from this: a SET statement that contains `[ \ ] ^ { } ~` is recorded as `SET ?`, whatever the connection's character set, and so is a SET statement in which reading stops. A statement with a `--` directly followed by DEL (0x7F) is read up to that `--` only, because eight client character sets read no comment there. A statement in which the name of a user variable is directly followed by a `` ` `` or an `@` is read up to that variable only, because swe7 reads both as part of the name: `` SELECT @a`total` `` and `` SELECT @a|`b` `` show `SELECT /* rest redacted: ambiguous quoting */`. A space before the `` ` `` avoids it: `` SELECT @a `total` `` is shown as before. **You lose** the text after these places, and the variable names and the shape of such statements, which are rare. On a swe7 connection, other statements with those characters can be displayed and grouped differently from the server's reading (see SECURITY.md).
   - **Who loses the most.** Values written into the SQL text. mysql2's `query()` interpolates its values before SQLOrbit sees the statement, and so do ORMs that call it: one non-ASCII value cuts the statement there. In a measured ORM-style workload, every statement with an accented, CJK or emoji value was cut, about a third of its text was withheld, and 14 statement shapes became 12. Server-side prepared statements (`execute()`) keep values out of the SQL text and lose nothing (SRC-01_K1_REMEDIATION.md).
   - **No way to restore it (removed, K-1).** The `mysqlClientEncoding` option, `declareMysqlClientEncoding()` and `verifyMysql2ClientEncoding()` used to declare UTF-8 for the whole process. A declaration could not see later changes (a prepared statement, `EXECUTE IMMEDIATE` and compound blocks on MariaDB, stored routines, `init_connect`), so it could become wrong unseen. **Breaking change:** each now throws `SQLOrbitConfigError` with what to do; the function sends no query. Remove them; nothing replaces them. SQLOrbit never changes a connection's settings.
   - **SQL modes.** See the next item.
@@ -571,8 +624,9 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   - **Adapter defaults (SRC-01, X-5).** `@sqlorbit/pg` labels every server `postgres`, and `@sqlorbit/mysql2` labels it `mysql`, unless told otherwise. Neither can see which server answers, and SQLOrbit sends no query to find out. **Label a wire-compatible server as itself** (`engine: 'cockroachdb'`, `'redshift'`, `'tidb'`, `'vitess'` …): its statements are then withheld whole. Left at the default, they are read with rules verified only on PostgreSQL or MySQL and MariaDB. Knex detects CockroachDB by itself; the other adapters take the label they are given. *(contract tests; no such server was run)*
   - **Override:** `engine: 'postgres'`, `'mysql'` or `'sqlite'` selects that dialect's rules. On SQL Server that leaks: `INSERT t EXEC p word` keeps its text under them, confirmed on a real server. *(tested on SQL Server 2022 through Knex, Sequelize and TypeORM)*
 - **Text in name positions (SRC-01, N-8).** A value written where the engine reads a name is kept: table, column, alias, constraint, index, view, channel, cursor, savepoint, prepared-statement, `PRAGMA` and module names, names after `IF [NOT] EXISTS` and `DROP … IF EXISTS`, MariaDB and MySQL user variables (`@word`), JSON_TABLE and XMLTABLE column names, and bare words in a SQLite view's query, which SQLite does not resolve when the view is created. **Some of these no server checks, so a server accepting the statement says nothing about them:** a `REFERENCES` target on SQLite always, and on MariaDB and MySQL under `foreign_key_checks = 0` or MyISAM; `CHECK`, `OPTIMIZE`, `REPAIR` and `ANALYZE TABLE word`, which report a missing table as a result row; constraint, index and partition names; `NOTIFY` and `LISTEN` channels. SQLite column types and `CAST` type names outside a closed list, MariaDB `TABLESPACE`, the word in an ODBC escape (`{word 1}`), SQL/XML names (`xmlelement(name word)`, however spelled, `U&"…"` included: X-2), a setting's name under `RESET` and `ALTER … RESET`, every name in a storage-parameter list under `ALTER TABLE | INDEX | VIEW | MATERIALIZED VIEW … RESET (…)` and `ALTER TABLE … ALTER COLUMN … RESET (…)` (the server removes a parameter the relation holds and ignores any other name; F-1 of the fresh assessment of an earlier development commit), SQLite pragma names outside SQLite's own list, and SQLite collations other than `BINARY`, `NOCASE` and `RTRIM` are not kept (X-4: PostgreSQL accepts `RESET app.word` for any word, SQLite ignores an unknown pragma, and resolves a collation only where it is used). **You lose** the setting's name in `RESET` rows (`RESET ?.?`; `RESET ALL`, `RESET TIME ZONE` and `RESET SESSION AUTHORIZATION` stay), the names in a storage-parameter `RESET` list (`ALTER TABLE t RESET (?)`; `SET (fillfactor = ?)` keeps its name, which the server checks), the names of an extension's pragmas such as SQLCipher's, and the names of collations the application registers. MariaDB and MySQL `ALTER TABLE t ORDER BY word`, which the review listed with these, keeps its name: all four servers reject an unknown column there on InnoDB. Assessed separately from N-1 to N-7 in SRC-01_N1-N7_REMEDIATION.md, section 8. *(tested)*
+- **An unquoted `TRUE`, `FALSE` or `NULL` is `?` everywhere, on every engine, with no exception.** Some drivers and ORMs write a Boolean or `null` parameter into the SQL text as that word, and SQLOrbit cannot tell it from one the application wrote: `a IS ?` with `null` is sent as `a IS NULL`. It does not try to tell a value from a part of the statement either, because that once kept a value (`CREATE TABLE t AS VALUES (NOT NULL)`). So table definitions are harder to read: `b INT NOT NULL` shows as `b INT NOT ?`, `b INT NULL` as `b INT ?`, `ON DELETE SET NULL` as `ON DELETE SET ?`. `\N` outside quotes, which MariaDB and MySQL before 8.0 read as `NULL`, is `?` too. **You lose** the difference between statements that differ only in such a word: `a IS NULL` and `a IS TRUE` are both `a IS ?`, and share a row and a fingerprint (`a IS NOT ?` stays apart). An unquoted name spelled `true`, `false` or `null` is `?` too, also after a `.`: `t.true` shows as `t.?`. A quoted name stays, and so does a longer word that contains one (`is_null`, `ISNULL`, `@null`). An `ignoreQueries` pattern that contains one of the three words no longer matches. **Not hidden:** an ORM that writes another statement for `null` (Sequelize: `a IS NULL` instead of `a = 1`) still has two rows, `a IS ?` and `a = ?`. *(tested on MariaDB, MySQL, PostgreSQL and SQLite)*
 - **SQLite words read as values (SRC-01-D1, D2).** SQLite stores a word after a column's `DEFAULT` as a string, bare or
-  written `[…]` or `` `…` ``, so it is `?`. `NULL`, `TRUE`, `FALSE`, `CURRENT_TIME`, `CURRENT_DATE` and `CURRENT_TIMESTAMP` stay, as do
+  written `[…]` or `` `…` ``, so it is `?`. `CURRENT_TIME`, `CURRENT_DATE` and `CURRENT_TIMESTAMP` stay, as do
   `INSERT … DEFAULT VALUES` and `ON DELETE SET DEFAULT`. A `PRAGMA` value is `?` too, unless it is a word of that pragma's own settings
   (`PRAGMA journal_mode = WAL`; `PRAGMA key = full` shows `?`, measured on SQLCipher 4.4.2) or the object name of a schema
   pragma (`PRAGMA table_info(users)`; a name, so kept whatever it spells). A function named in a parenthesized default (`DEFAULT (word())`) keeps its name
@@ -586,7 +640,7 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   **Kept as names, whatever they spell:** `SET ROLE`, `SET SESSION AUTHORIZATION`, `NOTIFY` and `LISTEN` channels, savepoint, cursor and prepared-statement names, and a reloption's name (`ALTER TABLE t SET (toast.word = 1)`, accepted on a table with no toast table). Its value is `?`. Under `RESET (…)` the same name is `?`, since there the server checks nothing (F-1 of the fresh assessment of an earlier development commit). *(tested on PostgreSQL 17.11)*
 - **MariaDB and MySQL system variables (development finding D3).** The servers turn a bare word at the root of a system variable's value into a string
   (`SET GLOBAL init_connect = word`, also `` `word` ``, `(word)`, `+word`), so it is `?`, in every target form, in lists and `SET STATEMENT`. Routines, events, triggers and compound statements are withheld whole. A word stays only if it
-  is a constant (`DEFAULT`, `NULL`, `TRUE`, `FALSE`, `CURRENT_*`) or belongs to the domain of one of 29 variables the servers enforce (`SET autocommit = ON`, `SET GLOBAL binlog_format = ROW`, known
+  is a constant (`DEFAULT`, `CURRENT_*`) or belongs to the domain of one of 29 variables the servers enforce (`SET autocommit = ON`, `SET GLOBAL binlog_format = ROW`, known
   character sets and collations). Any other variable shows `?`, so `SET GLOBAL read_only = ON` loses its word, and statements differing only in such a value share a fingerprint. In a larger expression
   function names and operators stay and operands are `?`. **Executable comments are read and never shown:** the server may read or skip each, so a SET with one anywhere after it keeps nothing after the SET, not even the variable's name. One holding `;` withholds its statement, and so does one holding `=` in `CREATE` or `ALTER`. Subqueries, variable names,
   role names and the account in `SET PASSWORD FOR` are kept. Under `IGNORE_BAD_TABLE_OPTIONS` a custom table option's name stays and its value is `?`. **No grammar walk was done for these servers,** and the forms kept by their first word alone (`SHOW`, `CALL`, `CHECK`, …) were spot-checked, not proven. *(tested on MariaDB 11.4 and 10.11, and MySQL 8.4, by probes; MySQL was not in CI then. Updated 2026-11-16: the integration suite now runs the same forms on MySQL 8.0 and 8.4, with `session_track_system_variables`, on the self-hosted runner only; see **Versions verified**)*
@@ -634,25 +688,82 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
     patterns below the threshold, loops whose inner query changes shape each iteration, work
     outside a request, per-row queries whose shape looks like keyset pagination, and OFFSET
     queries whose paging clause is not at the end of the statement.
-  - **Paging clauses** are recognized with positional (`?`), numbered (`$n`) and named (`:name`, `@name`, `$name`) placeholders and with
-    literal values; named values are removed by name (DI-1). mysql2's `query()` writes the values into the SQL and still reports them:
-    values at the end of the list equal to the clause's are taken as the clause's, so a pagination loop through `query()` is not an N+1
-    (DI-6). Whether a shape is paginated is decided by its first execution whose structure is wholly known, not by its first execution
-    (DI-2). *(tested, also live through mysql2 on MariaDB)*
-  - **Parameter values are read within fixed bounds** (A-2): 4 levels deep, 256 items per array, 256 named parameters, strings and binary
-    values of up to 16 KB (longer ones by length, first and last 8 KB), 4,096 values and 256 KB in all per execution. A value that is an
-    object, a `Map`, a `Set` or a class instance is read by its kind only, not its content. An execution whose values were not all read in
-    full **is never counted as "identical"** (DI-3); it still counts as a distinct parameter set where what was read differs, so such
-    executions can only be under-counted: an N+1 told apart only by a JSON document or a deep value is not reported. The keys of a
-    named-parameter object are listed once per execution, in time linear in their number (about 0.25 µs per key); everything else is bounded.
-    *(tested)*
+  - **Paging clauses** are recognized with positional (`?`), numbered (`$n`, and SQLite's `?n`) and named (`:name`, `@name`, `$name`) placeholders and with
+    literal values. If the parameters are an object, the values of the clause are removed by name (DI-1), numbers included. mysql2's `query()` writes the values into
+    the SQL and still reports them: values at the end of the list equal to the clause's are taken as the clause's, so a pagination loop through `query()` is not an N+1
+    (DI-6). A value that a `?` elsewhere in the statement takes is never one of them. Whether a shape is paginated is decided by its first execution whose
+    structure is wholly known, not by its first execution (DI-2). *(tested, also live through mysql2 on MariaDB)* A placeholder with a name or number that the
+    rest of the statement uses as well (`WHERE id = $1 … OFFSET $1`) selects rows, so its value stays with the row: a loop over it is reported, even if it was meant
+    to page. Named placeholders that differ only in their first character (`:id`, `@id`) are two. They share a value only if the object holds it under the bare name
+    `id`. An execution whose paging clause cannot be isolated neither makes an N+1 nor prevents one: for example one that mixes `?` with other placeholders or
+    numbers with names in a list, or a SQLite name with `::` or `( )` in the clause. If that is so for every execution, a real N+1 is not reported. Such executions can
+    still be reported as a repeated query. A loop that changes the spelling of its own keys (`id`, then `:id`) has different parameter sets. *(tested)*
+  - **Two known mistakes about paging in SQLite statements remain in 0.1.0-alpha.2.** A name in square brackets that contains the text of a paging clause
+    with a placeholder (`[a OFFSET ?]`) can be taken for one; a real N+1 over that statement is then not reported. And in a statement that mixes `?` with numbered
+    placeholders (`WHERE id = ? … OFFSET ?1`), the number of a `?` is not worked out: if the paging clause uses the same value under its number, that value can be
+    left out when executions are compared, so a real N+1 can be missed. Other quoted names and statements with one style of placeholder are not affected. Neither
+    changes what SQLOrbit keeps or shows of the SQL and its values.
+  - **Parameter values are read within fixed bounds** (A-2). *(tested)*
+    - **What is supported.** What the supported drivers and ORMs take as parameters: a list (array), a plain object of named parameters, binary data, a date,
+      or one single value in place of a list, which mysql2 accepts. Anything else is not looked into: no key of it is listed and no value taken from it. In
+      place of the parameters themselves it counts as 0 parameters. As a value among them it is read by its kind only, and so is a nested plain object (a JSON
+      document). A proxy is recognized first, without running any of its traps, so a list or object wrapped in one (some state libraries do that) is not read either.
+    - **What counts as named parameters.** An object that is no proxy, list, binary data or date, whose prototype is `null` or the `Object.prototype` of the context
+      that SQLOrbit runs in, and that is none of these kinds: `Map`, `Set`, `WeakMap`, `WeakSet`, map and set iterators, generators, `Promise`, `RegExp`, native
+      errors, `ArrayBuffer` and `SharedArrayBuffer`, wrapper objects such as `String`, `arguments`, a module namespace (`import * as`), and external objects of Node.js.
+      Other objects, such as class instances, a `URL` or a `WeakRef`, are refused by their prototype. If the application replaced that prototype by one of the two, SQLOrbit
+      does not recognize what the object was. It then counts as named parameters, with the enumerable data properties of its own, and findings about it can be wrong.
+      Being accepted does not show that an object is an ordinary one. *(tested)*
+    - **Reading parameters runs no getter, no trap of a proxy and nothing on a prototype.** A value is taken from an own data property only. If a list has an
+      empty place (a sparse array), or a place in a list or object is a getter, that value cannot be read. The same holds for the field `parameters` of what is passed to
+      `record()`: if it is a getter or inherited, the statement is recorded with 0 parameters. A successful SELECT whose structure is known is then marked as one whose
+      parameters were not read in full; other statements are not compared and carry no such mark. The other fields that `record()` takes are read as usual: pass a plain object. *(tested)*
+    - **Objects with native callbacks (P-1, accepted).** Node.js and native add-ons can make objects that answer for their properties with
+      code. SQLOrbit's checks do not tell the ones it is known to accept from ordinary named parameters. If the application passes one in place of the
+      parameters, or fails a statement with one as the error, listing or describing its properties can run that code. This is shown for the global object of a `vm` context
+      after its prototype was replaced. As Node.js makes that object, it is not looked into. An object of better-sqlite3 whose prototype was replaced computes a property when it is
+      described; nothing passes such an object as parameters. A native add-on could make an object that needs no such change; we know of none and have not tested one.
+      What the code does, how long it takes and whether it returns is up to that code. The number of parameters and the findings can be wrong then, and if it never returns,
+      neither does `record()`. If it records a statement itself, that is an execution of its own. Names, values and errors from such an object are not stored or shown.
+    - **Bounds.** 4 levels deep, 256 items per list, 256 named parameters, strings and binary values of up to 16 KB (longer ones by length, first
+      and last 8 KB), 4,096 values and 256 KB in all per execution. The list or object of parameters itself is one of the 4,096. The 256 KB are
+      characters of text and bytes of binary data, counted once for each pass over them:
+      - A string of up to 16 KB and binary data count once, to be hashed. Of a longer string, the two parts count twice, to be cut out and to be hashed.
+      - Numbers, dates and `BigInt` values count twice, to be written out as text and to be hashed. To write out a number, a date or a `BigInt` of up to
+        64 bits, 32 characters must be left; what it does not need is given back. A larger `BigInt` needs 16 KB left, its sign not counted. It is read in full up
+        to 16 KB of hexadecimal digits, beyond that by its sign and last 8 KB.
+      - Names count once to be hashed, once more to be matched if the paging clause has named placeholders, and by their length each time two names of
+        one length are compared to put them in order. If there are more than 256, or they are longer than 256 KB together, only their number is read.
+      - Comparing a parameter with a number written in the paging clause counts 32 characters and the length of that number, each time.
+    - **Order.** A bound is checked before the work it limits: before a value is taken from its list or object, and before text is read, converted or
+      compared. Each value is taken once at most, also if its list is reached again through another reference or a cycle, and a list or object is
+      never copied. Every time it is reached counts towards the bounds. Of a list, the first 256 places are tried in order. If the next step does not fit into what is left of the
+      4,096 values or 256 KB, or a value cannot be read, reading stops there. A last step that uses up exactly what is left is still done. The query is still recorded, with its time, its request and its number of
+      parameters. Only the digest of its parameters is missing.
+    - **Findings.** Only executions whose parameters were all read in full are compared (DI-3). The others count neither as an execution nor as a
+      distinct or identical parameter set towards a threshold, and do not decide whether a statement paged with `OFFSET` is a pagination loop. Holding the
+      compared executions, the competing warnings and the results of the configured ignore rules fixed, the possible N+1 and repeated-query findings, their order, their evidence and
+      the preceding statement are the same as without them, apart from the execution counts and durations, including their appearances in evidence, which include all eligible analyzed
+      executions of the occurrence. They are still executions, with the effects that any execution has: each takes a place in memory and in the part of it that a snapshot
+      analyzes (`maxAnalysisBytes`), so an older execution can drop out and a finding change with it. If slow, it contributes to its fingerprint's slow-query warning and can create one when
+      that fingerprint has no other slow execution in the analyzed window; a new warning can take one of the 500 places in a snapshot (`omitted` says how many did not fit). *(tested)*
+      An N+1 is therefore not reported if its executions each have a JSON document, a `Map`, a class instance, a proxy, a getter, an empty place in
+      a list, a string over 16 KB or a list over 256 items among their parameters, even if another parameter differs.
+    - **What is not bounded.** The keys of an object of named parameters are listed once per execution, in time linear in their number
+      (about 0.25 µs per key). Properties of such an object that are not enumerable are not parameters here:
+      they are not counted, read or compared. For a list, its length is the number of parameters, whatever is read of it. What the
+      JavaScript engine does within one operation is not counted either, such as joining a string that the application built from parts.
+      Listing these keys is accepted (A-2). Code that native callbacks run is a separate matter (P-1), and is not counted either.
+    - Two strings are the same only if they are the same in every UTF-16 unit, half surrogate pairs included. Up to 0.1.0-alpha.1 all such halves counted as one character.
+    - A value written in the SQL and the same value bound as a parameter count as different sets: the text of the statement is compared too.
   - **Only reads are SELECTs** (DI-4): an input holding a SELECT and another statement (`SELECT 1; DELETE …`), and a PostgreSQL `WITH` whose
     CTE writes, are typed `OTHER` and feed neither heuristic. A row that receives statements of different types (withheld forms share one
     text) is typed `OTHER`. Not covered: PostgreSQL `SELECT … INTO new_table`, which creates a table, is still a SELECT. *(tested, also live
     on PostgreSQL)*
-  - **Cost of the analysis** (A-1): building a snapshot is linear in the retained events, and synchronous. About 20 ms at the default
-    `maxEvents` of 5,000; at 160,000 events in one request about 225 ms on the development machine (Windows, Node 22). Raising `maxEvents`
-    raises that blocking time in proportion. The result is reused until the store changes.
+  - **Cost of the analysis** (A-1): building a snapshot is synchronous. It visits each retained event and request a fixed number of times,
+    and sorts their durations for exact percentiles and its lists for display, so its work is at most O(n log n) in what is retained. About
+    20 ms at the default `maxEvents` of 5,000; at 160,000 events in one request about 225 ms on the development machine (Windows, Node 22).
+    Raising `maxEvents` raises that blocking time slightly more than in proportion. The result is reused until the store changes. *(tested)*
 - **"Slow" means "at or above the configured threshold"**, nothing more. SQLOrbit never runs
   EXPLAIN and cannot say why a query was slow or whether it is wrong.
 - **Percentiles** are exact nearest-rank values over the *retained window*, not the process
@@ -660,7 +771,13 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   `evicted` and `sampledOut` show how much is outside the window.
 - **Sampling** is decided per request. With `sampleRate < 1`, totals are not scaled up; they
   describe sampled traffic only. Slow and failed queries are kept from unsampled requests by
-  default, which skews percentiles upward when sampling is on.
+  default, within `exceptionalCapture` (M3), which skews percentiles upward when sampling is on. A
+  query outside any request is sampled on its own. The decision is taken before any SQL work in
+  `record()`; with `alwaysCaptureSlowAndFailed: false` the TypeORM and Knex integrations also skip their
+  per-query entry for unsampled requests (M3). Other integrations still do their per-query work
+  (timing, reading the driver's query object) before `record()` decides. With Knex and a driver
+  integration (`@sqlorbit/pg`, `@sqlorbit/mysql2`) on the same connections, such a query is counted in
+  `sampledOut` twice, once by each.
 - **Fingerprints** of successful statements are a hash of normalized SQL (16 hex digits, the same in every
   process). `IN (…)` lists collapse to one shape; single-row and multi-row `VALUES` are different shapes.
   Structurally different SQL producing the same plan is not merged. Failed statements are not grouped by SQL at
@@ -718,6 +835,54 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   time (plus those with listed findings), 500 findings and 500 endpoints, and says how many more
   are retained. The SQL text filter searches the first 400 characters of each statement; the
   details panel always shows the full stored SQL.
+
+## Production profile, restricted capture and collection without a dashboard (M4)
+
+- **Experimental.** `profile: "production"` and `capture: "restricted"` have not been qualified under production load.
+  Their defaults were chosen from the M2/M3 measurements on one development machine; M5 measured them under local load
+  with one stack only (below).
+- **A sample.** At the profile's `sampleRate` of 0.05, 95 % of requests are not recorded, except slow and failed queries
+  within `exceptionalCapture` (10 per second, bursts of 50). Counts, percentiles and endpoint figures describe the
+  sample; N+1 and repeated-query findings are found only in sampled requests, so a pattern on a rarely called endpoint
+  may never be seen. `coverage` in `resources()` and the snapshot names every known reason the data is incomplete; it
+  cannot name what SQLOrbit never saw (uninstrumented connections, see above).
+- **Restricted capture loses detail.** Rows show a fixed label instead of SQL, so two statements of one type are told
+  apart only by their fingerprint, and the text-limit notes (`textLimit`) do not apply. Fingerprints change with every
+  process, so a fingerprint copied from one run does not identify the statement in another: `nPlusOne.ignore` entries
+  should be SQL patterns or deterministic fingerprints from a development run, which are matched when each statement is
+  first recorded (against what is not retained). Requests without a route template reported by the framework are all
+  grouped under one label. Failed queries keep only their category. Statements are still read and normalized
+  transiently (SECURITY.md).
+- **Without a dashboard** (`dashboard: false`), nothing is served: the diagnostics are read with `snapshot()`,
+  `fingerprint()`, `request()` and `resources()`. SQLOrbit has no exporter or log output of its own (by design: no
+  telemetry); what an application does with that data is the application's responsibility.
+
+## Production profile under local load (M5)
+
+- **One stack, one machine.** The profile was run under sustained load with NestJS 11, TypeORM 1.1.2, mysql2 and
+  MariaDB 11.4.13 on Node.js 24.22.2, Windows 11, one 12-thread desktop, with synthetic data (PERFORMANCE.md); TypeORM
+  0.3.31 on Node.js 22.22.3 only for one short indicative run. Other frameworks (including NestJS 10, supported from 10.4.17 but
+  checked only functionally, M5.2), ORMs, databases, Node.js versions, Linux and containers were not run this way;
+  their adapters are covered by the compatibility tests only.
+- **It costs CPU on every request, sampled or not.** With `alwaysCaptureSlowAndFailed` on (the profile's default), every
+  query is timed and paired so that a slow or failed one can still be kept, and every request is tracked. In this
+  workload that was about 52 µs of CPU per request after the M5.1 optimization (about 9 % more than no SQLOrbit; about
+  75 µs, 13 %, before it), about 1.3 times the garbage collection time of the same application without SQLOrbit (whose
+  own collection time varied by more than that between rounds), and about 5 % less throughput at saturation (about 8 % in
+  one indicative run on Node.js 22 with TypeORM 0.3.31). The cost is
+  spread over request tracking, the TypeORM adapter's per-query pairing and TypeORM's own subscriber dispatch; no single
+  part of it can be removed without giving up per-request attribution or slow and failed capture. The profile's
+  predefined target of at most 5 % more CPU per request is **not met**. A process without that much CPU headroom will
+  notice.
+- **A limited soak is not proof of stability.** Memory stayed flat for 15 minutes after a 15-minute run of steady load,
+  a burst and recovery (about 1.7 million requests). Longer runs, other traffic patterns and memory leaks in code paths
+  this workload did not reach were not tested.
+- **Overload suspension did not trigger at the default thresholds** in any of these runs, including the closed-loop
+  burst; it was shown under real load only with `overload.queriesPerSecond` lowered to 200. The thresholds are not
+  tuned for any particular application.
+- **During database degradation** (connections stalled for 10 s, a table missing for 30 s) responses were the same with
+  and without SQLOrbit; the slow and failed queries kept were limited by `exceptionalCapture` and the rest counted as
+  skipped.
 
 ## Operational limits
 
@@ -802,9 +967,98 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   leaving a dashboard open against an always-on production process (release criterion P1). The
   build interval (`snapshotMaxAgeMs`) and the API limit can be set only on the core
   `DashboardHandler`, not yet through `createSQLOrbitHttp` or `SQLOrbitModule.forRoot`.
-- **Memory**: bounded, but the bound depends on SQL length. Defaults (5 000 events, 2 000 requests,
-  2 000-char SQL) measured about 2.6 MB with 200 distinct shapes; the theoretical worst case
-  (5 000 distinct 2 000-character statements) is around 25 MB.
+- **Memory**: entry counts and, since M2, a budget in *accounted* bytes. Neither is a limit on the
+  heap or on the process's memory.
+  - **Entry counts.** The store keeps at most `maxEvents` events, `maxRequests` request records and
+    one SQL row per retained event's fingerprint; a row's text is at most `maxQueryLength` characters
+    plus "…".
+  - **Accounted bytes (`maxRetainedBytes`).** Each event, fingerprint row and request record is
+    accounted once, at a fixed per-object estimate plus 2 bytes per character of its text
+    (`RETAINED_BYTE_ESTIMATES`; a row shared by many events and a request shared by its events count
+    once). Above the budget the oldest event or request record, by start time, is removed and counted
+    (`evictedForBudget`, `requestsEvictedForBudget`); whichever bound is reached first applies. A
+    single record larger than the whole budget is refused and counted (`oversized`). The default is
+    32 MiB, or 1 KiB per allowed event and request record if that is more; at the other defaults the
+    store never reaches it, so it retains what it did before. What it bounds is long, distinct SQL with
+    raised limits: up to M1, `maxEvents` 100 000 with 4 000-character statements kept 20 000 events in
+    80.7 MB of heap; with the default budget 13 679 events in 57.0 MB, with 16 MiB 2 197 events in 11.7
+    MB. A budget smaller than what one query of `maxQueryLength` can need is refused at startup.
+  - **Accounted is not measured.** After forced garbage collection (Windows 11, Node.js 22.22.3, 3
+    runs, spread under 0.05 MB) the retained heap was 0.57–0.87 times the accounted figure for workloads
+    of more than a few MB, but 1.11 times for 5 000 short repeated statements (2.8 MB heap, 2.5 MB
+    accounted), because the store's fixed structures are not accounted. Process memory (RSS) is larger
+    again; see the Linux VM figure below.
+  - **The reused analysis** is kept within `maxAnalysisBytes` (default `maxRetainedBytes`), at its own
+    estimates (`ANALYSIS_BYTE_ESTIMATES`). Since M3 an analysis is never built larger than that budget (see
+    below), so `analysisNotCached` stays at 0 in practice; it remains as a safeguard. The dashboard's
+    cached snapshot body is bounded by its fixed limits (1 000 shapes and those of listed warnings, 500 warnings,
+    500 endpoints, previews of 400 characters plus "…" if cut), not by bytes.
+  - **Building an analysis is bounded by an estimate (M3).** A build allocates temporarily, in proportion
+    to what it analyzes. Before building, SQLOrbit estimates that allocation from the number of events,
+    distinct fingerprints and request records (`ANALYSIS_BUILD_BYTE_ESTIMATES`: 1 152 bytes per event,
+    1 792 per distinct fingerprint, 2 048 per request record, 64 KiB fixed). Over `maxAnalysisBytes` it
+    analyzes only the newest events whose estimate fits (every one counted as a possible distinct
+    fingerprint and request), with the request records that started within them, and labels the result:
+    the snapshot's `analysis` gives `complete: false`, the analyzed and retained counts, the estimate and
+    the budget, and `analysisPartial` is counted. Totals, percentiles, warnings, endpoints and the
+    fingerprint list then describe that window only. A request that started before the window contributes
+    only its queries inside it, so an N+1 loop spanning the window's start can be under-counted, never
+    over-counted; `fingerprint()` details for a shape with no event in the window are not available. At
+    the default limits a whole analysis always fits (estimate at most 18.0 MiB against 32 MiB); raised
+    limits can now give partial analyses where M2 analyzed everything (for example 100 000 events of
+    one shape: 90 608 analyzed at the default budget), which is the compatibility cost of the bound.
+    Measured (Windows 11, Node.js 22.22.3 and 24.22.2, no collection during the build): 2.2–11.7 MB at
+    the defaults; 50 000 distinct short shapes 99 MB (Node 22) and 77 MB (Node 24) before M3, 34–39 MB
+    with M3 against a 50.8 MB budget. The estimate is not a bound: one build of the same 31 961 events
+    allocated between 38 and 86 MB in repeated runs, depending on how far the JIT had optimized the
+    analysis, and the constants are set above the largest per-event figure measured, not above every
+    possible one. The build is synchronous; its memory is released afterwards and is in no retained budget.
+  - **Queries waiting for completion** (TypeORM, Knex) are bounded by count, `maxPendingQueries`
+    (default 10 000) across all adapters, runners and DataSources together, and by age, `maxPendingAgeMs`
+    (default 15 minutes, M3), and hold no SQL text or parameter values; see the TypeORM paragraph above.
+    Neither bound is a memory budget.
+  - `sqlOrbit.resources()` returns the accounted bytes, the counts, the analysis-cache estimate, the
+    pending count and every counter, without the dashboard. `reset()` clears the counters too.
+  - Up to 0.1.0-alpha.1 a statement longer than `maxQueryLength` kept its whole normalized text (up to
+    `maxInputLength` characters) reachable until a snapshot read it: 5 000 statements of 49 000
+    characters grew the heap by 233 MB, and the "around 25 MB" worst case this page gave then was wrong
+    (finding PRD-01). Up to M1 a recording that failed after its fingerprint was looked up (for example
+    on parameters whose getters throw) left a fingerprint row with no event until the next reset.
+  These are measurements of chosen workloads on one machine, not guarantees: SQLOrbit sets no limit on
+  its total memory or the process's.
+- **Overload protection (M3)** is coarse, per SQLOrbit instance, and protects SQLOrbit's own work, not the
+  application. Since M4 it is **off by default** for development use and on with `profile: "production"`.
+  - **Signals.** Once per second, from a timer started with the first query or request and stopped by
+    `close()` (unreferenced: it never keeps the process alive): the 99th-percentile event-loop delay over the
+    last second (sampled every 20 ms, so shorter stalls are seen only partly), V8's used heap over its heap
+    limit (not the process's resident memory, and not native or Buffer memory), and the queries offered to
+    SQLOrbit per second (sampled-out ones included). Adapters' entries in flight are not a signal: they are
+    bounded by count and age already.
+  - **Suspension.** Three checks in a row at or above any threshold suspend recording, so a short spike does
+    not, and a sustained overload is reacted to after about 3 seconds. While suspended, every query is
+    dropped before its SQL is read, slow and failed ones included, and counted in `droppedWhileSuspended`;
+    a sampled request that lost queries reports how many (`uncapturedQueries` in its details), and its
+    N+1 and endpoint figures are incomplete. Adapters still time queries and pair completions while
+    suspended; that per-query work is not suspended, except that the TypeORM integration does not read the
+    statement's text then. The cost of that: a TypeORM query that starts while suspended and completes after
+    recording resumes is recorded without a request, and so can be a query of the same text length and
+    parameters object that was in flight with it. Nothing is queued.
+  - **Recovery.** At least 30 seconds after suspending, and five checks in a row with every signal below
+    70 % of its threshold. A suspension that starts within 10 minutes of the last resume lasts at least
+    twice as long as the previous one, up to 10 minutes. `reset()` clears the counters, not the state.
+  - **What it does not do.** It reduces no load the application itself causes; at a high query rate the
+    application's own cost dominates. It is not adaptive sampling: collection is either on or off. Each
+    SQLOrbit instance has its own guard and timer, and an instance created inside a worker thread watches
+    that thread's event loop. The thresholds are defaults chosen for a development machine, not values
+    validated under production load.
+  - **Exceptional queries.** Slow and failed queries of unsampled requests are kept within
+    `exceptionalCapture` (default 100 per second, bursts of 200, per instance); past it they are skipped
+    before their SQL is read and counted in `exceptionalSkipped`, and their request reports them as
+    uncaptured. A failure storm therefore keeps at most that sample, and its percentiles and error counts
+    describe the sample. Queries of sampled requests are never budgeted.
+  - **Status.** `sqlOrbit.resources().collection` (and the snapshot's `collection`) give the state, since
+    when, the reason (`event-loop-delay`, `heap` or `query-rate`), the number of suspensions, the earliest
+    resume time, the last sample and the thresholds: numbers and fixed labels only.
 - **Overhead** (PERFORMANCE.md; one machine, a Core i5-12400, measured on Windows 11 with Node 22 and in
   a Linux VM on the same desktop with Node 22 and 24; local databases): enabled, each recorded statement
   costs about 25–60 µs of CPU in the application process with PostgreSQL or MariaDB adapters (up to
@@ -818,6 +1072,28 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   parameter HMAC) is ≈ 3 µs per statement. A statement of 50 KB or more costs about 1 ms to record.
   Not measured on a native Linux host, other hardware or under production traffic. Disabled SQLOrbit
   costs nothing measurable.
+  - **TypeORM pairing hashes the whole statement.** The pairing key (since M2) reads every character of the
+    SQL text, up to twice per tracked query while recording is not suspended, and is not limited by `maxInputLength`. Measured on one machine at
+    about 1.3 ns per character per key: 0.13 ms per key for a 100 KB statement, 1.3 ms for 1 MB, 13 ms for
+    10 MB. The text is the application's own and is comparable to what the driver does with it. Accepted;
+    not optimized.
+- **SQLOrbit resets the RegExp legacy statics (P-2, accepted).** Each time SQLOrbit has worked on a statement that it admits for recording, successful or failed, also if the recording fails,
+  or an exported function reads one (`normalizeSql`, `classifyError`), it ends with a match against the empty string, so that no SQL text stays reachable as the last RegExp subject (see SECURITY.md,
+  "Memory is the trust boundary"). The process-wide legacy statics (`RegExp.$1`…`$9`, `RegExp.lastMatch`,
+  `RegExp.input`/`$_` and the rest) are then empty. Up to 0.1.0-alpha.1 they were left as the application's
+  last match for most plain statements. Only code that reads a legacy static after a synchronous call that
+  reaches SQLOrbit (for example a driver call that records its query synchronously) can notice; such code
+  should save the value first. Queries that are sampled out, or dropped while collection is suspended or
+  over the exceptional budget, are not recorded and do not reset them: SQLOrbit returns before it matches anything against their SQL.
+  If a recording fails, the one log line about it, which is fixed text, is written after the reset, so what a logger of the
+  application matches stays. Building a snapshot or details resets nothing: a pattern in `nPlusOne.ignore` that matches there can leave the
+  redacted SQL, the fingerprint or the endpoint of a finding as the last RegExp subject.
+- **Patterns in `ignoreQueries` and `nPlusOne.ignore` are strings or ordinary RegExps.** SQLOrbit copies each RegExp when it is created
+  and matches with the copy, each text from its start, with all standard flags. It does not change yours (up to 0.1.0-alpha.1 it changed the `lastIndex`). What
+  you do to the RegExp or the list later has no effect. A subclass, a `Proxy`, or a RegExp with properties of its own, such as a `test` or `exec`, is refused
+  at startup *(tested)*, and so is a RegExp from another realm, such as a `vm` context. The error is a `SQLOrbitConfigError`, with one exception: checking a `Proxy`
+  at startup can run its `getPrototypeOf` trap, and if that throws, or the `Proxy` is revoked (a `TypeError`), that error stops the startup instead. Create the
+  patterns in the realm that SQLOrbit runs in. How long a match takes depends on your pattern.
 - **Memory** (Linux VM): the heap holds 3–9 MB of retained data at the default limits, flat for 1.28
   million statements, but the process's resident memory plateaus **28–86 MB (Node 22) and up to about
   190 MB (Node 24) above a disabled process**: V8 keeps a larger heap reserve and the allocator keeps
@@ -831,16 +1107,17 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   event loop for 13–25 ms on the reference desktop, 16–23 ms in the Linux VM, up to about 50 ms on
   small shared machines). Short, explicitly authorized troubleshooting sessions are the supported
   production use (the release criteria, section 3).
-- **Versions verified** (the commitment is the release criteria, section 4):
+- **Versions verified** (the commitment is the release criteria, section 4). This list is about compatibility: SQLOrbit works there. The much shorter list of
+  configurations that the confidentiality assessment covers is in [SECURITY.md](SECURITY.md#sql-confidentiality-protections-and-assurance).
   - **CI, Linux, Node 22 and 24:** every integration suite with MariaDB 11.4 and PostgreSQL 17
-    (Docker) and the workspace versions: pg 8.23.1, mysql2 3.24.6, TypeORM 1.1.2, Knex 3.3.0,
+    (Docker) and the workspace versions: pg 8.23.1, mysql2 3.27.0 (on 2026-12-24 run locally only, CI pending), TypeORM 1.1.2, Knex 3.3.0,
     Sequelize 6.37.8, MikroORM 7.2.5, Prisma 7.10.1, Drizzle 0.45.4, Kysely 0.29.6, NestJS 11.2,
     Express 5.2, Fastify 5.12.
   - **CI compatibility jobs, Linux:** each adapter's own suite at the floor of its peer range, on the
-    oldest Node.js its libraries support: TypeORM 0.3.31, pg 8.11.0, mysql2 3.22.0, Knex 3.0.1 and
+    oldest Node.js its libraries support: TypeORM 0.3.31, pg 8.11.0, mysql2 3.25.0 (pending on 2026-12-24), Knex 3.0.1 and
     Sequelize 6.37.8 on Node 22.0.0; MikroORM 6.6.14 and 7.0.14 on 22.17.0; Prisma 6.16.0 and 7.0.0 on
-    22.12.0; Drizzle 0.45.2 and 1.0.0-rc.5, Kysely 0.28.17, 0.29.0 and 0.29.7, and the NestJS module on
-    NestJS 11.0.0 (reflect-metadata 0.1.13, rxjs 7.1.0, with a type-check) on 24.0.0. Cross-adapter and
+    22.12.0; Drizzle 0.45.2 and 1.0.0-rc.5, Kysely 0.28.17, 0.29.0 and 0.29.7, and the NestJS module's tests
+    (all of its test files) on NestJS 10.4.17 and 11.0.0 (reflect-metadata 0.1.13, rxjs 7.1.0, with a type-check) on 24.0.0. Cross-adapter and
     framework suites run only with the workspace versions.
   - **CI, Windows, Node 22:** typecheck and unit tests only. The database suites were also run on
     Windows by hand during development; that is not repeated by CI.
@@ -885,12 +1162,19 @@ the release criteria and the SRC-01 reports) are not published ([README.md](READ
   - Supported Node versions are 22 and 24 (`engines`), tested at 22.0.0, 24.0.0 and the newest minors;
     some libraries need a newer minor themselves (the release criteria, section 4, "Node.js per
     integration"). SQLOrbit does not refuse older minors.
-    Untested: macOS, NestJS 10/12, NestJS on Fastify, Express 4, Fastify 4, Koa, Hapi, MySQL server
-    in GitHub-hosted CI (self-hosted runner only, above), TypeORM `type: 'mysql'`, `@mikro-orm/mysql`,
-    MySQL 9, PostgreSQL other than 17, pg-native, other Node versions.
+    Untested: macOS, NestJS 12, NestJS on Fastify, Express 4 (other than under NestJS 10, below),
+    Fastify 4, Koa, Hapi, MySQL server in GitHub-hosted CI (self-hosted runner only, above), TypeORM
+    `type: 'mysql'`, `@mikro-orm/mysql`, MySQL 9, PostgreSQL other than 17, pg-native, other Node versions.
+  - **NestJS 10, from 10.4.17** (peer range `^10.4.17 || ^11.0.0` since M5.2). The CI compatibility job is set to run
+    all of the module's test files and the type-check on 10.4.17 (Express 4); M5.2 ran that script locally on Windows
+    (Node 22.22.3 and 24.22.2), and it has not yet run in CI. Checked locally only: 10.4.22 the same way, and 10.4.22
+    with `@nestjs/typeorm` 10.0.2, TypeORM 0.3.31 and mysql2 3.26.6 against MariaDB 10.6, 10.11 and 11.4. Not
+    supported: 10.0.0 to 10.4.16 (10.0.0's own `@nestjs/common` declarations fail the type-check, with or without
+    SQLOrbit; the releases in between were not tested). Not measured under load (M5's figures are NestJS 11). Every
+    NestJS 10 release pins `multer` and `body-parser` versions with high-severity advisories (SECURITY.md).
 - **NestJS 12 is ESM-only.** The adapter is compiled to CommonJS and has only been tested with
-  NestJS 11 (11.0.0 and 11.2.8; peer range `^11.0.0`, with `reflect-metadata` `^0.1.13 || ^0.2.2` and
-  `rxjs` `^7.1.0`). TypeScript users need `@types/express` 5: the adapter's declarations use Express
-  types. NestJS pins `multer`, `path-to-regexp` and (11.0) `body-parser` versions with high-severity
-  advisories in most 11.x releases; they are in the application's tree, not SQLOrbit's
+  NestJS 10 (10.4.17 and 10.4.22) and 11 (11.0.0 and 11.2.8; peer range `^10.4.17 || ^11.0.0`, with `reflect-metadata`
+  `^0.1.13 || ^0.2.2` and `rxjs` `^7.1.0`). TypeScript users need `@types/express` 5 (with NestJS 10, 4 also
+  type-checks): the adapter's declarations use Express types. NestJS pins `multer`, `path-to-regexp` and
+  `body-parser` versions with high-severity advisories in most 11.x releases and in every 10.x release; they are in the application's tree, not SQLOrbit's
   (SECURITY.md, "Advisories in the application's dependencies").

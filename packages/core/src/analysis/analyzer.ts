@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { matchesAny, type ResolvedOptions } from '../options';
 import type { EventStore, StoreCounters } from '../store/event-store';
+import type { CollectionStatus } from '../overload';
+import { coverageOf, type DiagnosticCoverage } from '../coverage';
 import type { ErrorCategory, FailureGroup, QueryErrorInfo, QueryEvent, RequestContext, StatementType, TextLimit, Warning, WarningKind, WarningSample } from '../types';
 import { truncateSql } from '../sql/normalize';
 import { chooseBucketMs, MAX_TIMELINE_BUCKETS, histogram, percentile, round, summarize, type DurationSummary, type HistogramBucket } from './stats';
@@ -80,9 +82,44 @@ export interface Snapshot {
     nPlusOneMinRepeats: number;
     nPlusOneMinDistinctParameterSets: number;
     repeatedIdenticalMinRepeats: number;
+    /** Budget of accounted retained bytes (M2). */
+    maxRetainedBytes: number;
+    /** Bound of adapter entries for queries in flight (M2). */
+    maxPendingQueries: number;
+    /** Operating profile and capture policy (M4). */
+    profile: 'development' | 'production';
+    capture: 'full' | 'restricted';
   };
+  /**
+   * Whether this snapshot is a complete record of the queries offered since start or reset, and if not why (M4): sampling,
+   * evictions, released pending entries, the exceptional budget, overload suspension, a partial analysis.
+   */
+  coverage: DiagnosticCoverage;
+  /** The analyzed window (all retained data unless `analysis.complete` is false). */
   window: { from: number | null; to: number | null; retainedEvents: number; retainedRequests: number; retainedFingerprints: number };
   counters: StoreCounters;
+  /**
+   * Resource accounting at the time of the snapshot (M2). `retainedBytes` is an estimate of the store's retained data
+   * (events, fingerprints, request records), never a measurement of process memory.
+   */
+  resources: { retainedBytes: number; maxRetainedBytes: number; pendingQueries: number; maxPendingQueries: number };
+  /**
+   * What this snapshot's analysis covers (M3). When `complete` is false, the store held more than `maxAnalysisBytes`
+   * allowed analyzing at once: only the newest `analyzedEvents` events and the requests that started within them were
+   * analyzed, and every list, summary value and warning describes that window only.
+   */
+  analysis: {
+    complete: boolean;
+    analyzedEvents: number;
+    analyzedRequests: number;
+    retainedEvents: number;
+    retainedRequests: number;
+    /** Estimated working set of building the whole store's analysis (ANALYSIS_BUILD_BYTE_ESTIMATES); an estimate. */
+    estimatedBuildBytes: number;
+    maxAnalysisBytes: number;
+  };
+  /** Collection state at the time of the snapshot (M3): active, or suspended by the overload guard, and why. */
+  collection: CollectionStatus | null;
   summary: {
     totalQueries: number;
     slowQueries: number;
@@ -147,6 +184,8 @@ export interface RequestView {
   queryCount: number;
   dbTimeMs: number;
   errorCount: number;
+  /** Queries of the request not recorded because of suspension or the exceptional budget (M3); absent when none. */
+  uncapturedQueries?: number;
 }
 
 export function endpointOf(r: RequestContext): string {
@@ -166,6 +205,7 @@ function toRequestView(r: RequestContext): RequestView {
     queryCount: r.queryCount,
     dbTimeMs: round(r.dbTimeMs),
     errorCount: r.errorCount,
+    ...(r.uncaptured ? { uncapturedQueries: r.uncaptured } : {}),
   };
 }
 
@@ -200,15 +240,20 @@ function maxOf<T>(items: readonly T[], pick: (item: T) => number): number {
 }
 
 /**
- * Pagination loops repeat one SELECT with moving paging values; that is not an N+1 pattern
- * (see paging.ts). An OFFSET-paginated shape still counts when its executions also differ in
- * values other than LIMIT/OFFSET, e.g. "first 3 comments" loaded once per post.
+ * Whether enough executions with enough different values repeat one SELECT. Pagination loops do so with moving paging values, and are no N+1 pattern
+ * (see paging.ts). So an OFFSET-paginated shape is judged by its rows: the values other than LIMIT/OFFSET, e.g. "first 3 comments" loaded once per
+ * post. An execution whose row is not known (its paging clause could not be isolated) says nothing about that: it neither makes the pattern nor
+ * makes it pagination.
  */
-function exemptAsPagination(occ: PatternOccurrence, o: ResolvedOptions): boolean {
-  const paging = (occ.events[0] as QueryEvent).info.paging;
-  if (paging === undefined) return false;
-  if (paging === 'keyset' || occ.rowDistinct === undefined) return true;
-  return occ.rowDistinct < o.nPlusOne.minDistinctParameterSets;
+function repeatsPerRow(occ: PatternOccurrence, { minRepeats, minDistinctParameterSets }: ResolvedOptions['nPlusOne']): boolean {
+  switch ((occ.compared[0] as QueryEvent).info.paging) {
+    case 'keyset':
+      return false;
+    case 'offset':
+      return occ.rowsKnown >= minRepeats && occ.rowDistinct >= minDistinctParameterSets;
+    default:
+      return occ.compared.length >= minRepeats && occ.distinct >= minDistinctParameterSets;
+  }
 }
 
 const NPLUSONE_CAVEATS = [
@@ -288,13 +333,18 @@ interface RequestGroup {
 
 interface PatternOccurrence {
   request: RequestContext;
-  events: QueryEvent[];
+  /** The executions whose parameters were read in full, in order. They alone decide the findings: all below but `repeats` and `totalMs` is of these. */
+  compared: QueryEvent[];
+  /** All executions and their time, for the text of a finding. Never compared with a threshold. */
   repeats: number;
+  totalMs: number;
+  /** Distinct parameter sets. */
   distinct: number;
   maxIdentical: number;
-  /** Distinct parameter sets ignoring LIMIT/OFFSET values; undefined when not known for every execution. */
-  rowDistinct?: number;
-  totalMs: number;
+  /** Executions for which the parameter set without the LIMIT/OFFSET values is known, and how many distinct ones there are. */
+  rowsKnown: number;
+  rowDistinct: number;
+  /** The compared execution of another shape before the first of this one. */
   preceding?: QueryEvent;
 }
 
@@ -317,53 +367,58 @@ function feedsPatterns(e: QueryEvent): boolean {
   return e.success && !e.info.sqlWithheld && !e.info.structureWithheld && !e.patternsUnreadable && e.info.statementType === 'SELECT';
 }
 
+/** DI-3: only an execution whose parameters were read in full is compared with others. */
+const isCompared = (e: QueryEvent): boolean => e.paramHash !== undefined && !e.paramsIncomplete;
+
 /**
- * The shapes repeated within one request. Linear in the request's events (A-1): each shape's preceding SELECT is the last eligible execution
- * before the shape's first, recorded in the one pass that groups them. Every eligible execution before a shape's first is of another shape.
+ * The shapes repeated within one request. Linear in the request's events (A-1): each shape's preceding SELECT is the last compared execution
+ * before the shape's first, recorded in the one pass that groups them. Every compared execution before a shape's first is of another shape.
+ *
+ * An execution that is not compared only adds to the totals: for the events given here, the findings, their order among each other and what they point at
+ * are the same without it. Which events are given here, and which warnings of all kinds the snapshot has room for, is decided elsewhere (analysisWindow,
+ * SNAPSHOT_LIMITS), and there every execution counts.
  */
 function patternOccurrences(group: RequestGroup): PatternOccurrence[] {
+  const totals = new Map<string, { repeats: number; totalMs: number }>();
   const byFp = new Map<string, { list: QueryEvent[]; preceding?: QueryEvent }>();
-  let lastEligible: QueryEvent | undefined;
+  let lastCompared: QueryEvent | undefined;
   for (const e of group.events) {
     if (!feedsPatterns(e)) continue;
-    let entry = byFp.get(e.info.fingerprint);
-    if (!entry) byFp.set(e.info.fingerprint, (entry = { list: [], preceding: lastEligible }));
+    const { fingerprint } = e.info;
+    const total = totals.get(fingerprint);
+    if (total) {
+      total.repeats++;
+      total.totalMs += e.durationMs;
+    } else totals.set(fingerprint, { repeats: 1, totalMs: e.durationMs });
+    if (!isCompared(e)) continue;
+    let entry = byFp.get(fingerprint);
+    if (!entry) byFp.set(fingerprint, (entry = { list: [], preceding: lastCompared }));
     entry.list.push(e);
-    lastEligible = e;
+    lastCompared = e;
   }
   const out: PatternOccurrence[] = [];
-  for (const { list, preceding } of byFp.values()) {
+  for (const [fingerprint, { list, preceding }] of byFp) {
     if (list.length < 2) continue;
     const perHash = new Map<string, number>();
-    // DI-3: only executions whose parameters were read in full can be called identical. The others still count as distinct parameter sets
-    // where their digests differ, which can only under-count.
-    const perCompleteHash = new Map<string, number>();
     const rowKeys = new Set<string>();
-    let rowKeysKnown = true;
-    let totalMs = 0;
+    let rowsKnown = 0;
     for (const e of list) {
-      const key = e.paramHash ?? '∅';
-      perHash.set(key, (perHash.get(key) ?? 0) + 1);
-      if (!e.paramsIncomplete) perCompleteHash.set(key, (perCompleteHash.get(key) ?? 0) + 1);
-      if (e.rowKeyHash === undefined) rowKeysKnown = false;
-      else rowKeys.add(e.rowKeyHash);
-      totalMs += e.durationMs;
+      const hash = e.paramHash as string;
+      perHash.set(hash, (perHash.get(hash) ?? 0) + 1);
+      if (e.rowKeyHash === undefined) continue;
+      rowsKnown++;
+      rowKeys.add(e.rowKeyHash);
     }
     let maxIdentical = 0;
-    for (const c of perCompleteHash.values()) if (c > maxIdentical) maxIdentical = c;
-    out.push({
-      request: group.request,
-      events: list,
-      repeats: list.length,
-      distinct: perHash.size,
-      maxIdentical,
-      rowDistinct: rowKeysKnown ? rowKeys.size : undefined,
-      totalMs,
-      preceding,
-    });
+    for (const c of perHash.values()) if (c > maxIdentical) maxIdentical = c;
+    const { repeats, totalMs } = totals.get(fingerprint) as { repeats: number; totalMs: number };
+    out.push({ request: group.request, compared: list, repeats, totalMs, distinct: perHash.size, maxIdentical, rowsKnown, rowDistinct: rowKeys.size, preceding });
   }
   return out;
 }
+
+/** Takes a finding, and the id of the first execution that makes it: of findings of equal rank, the one that began first comes first. */
+type Add = (first: number, warning: Warning) => void;
 
 interface WarningAccumulator {
   kind: WarningKind;
@@ -373,17 +428,16 @@ interface WarningAccumulator {
   occurrences: PatternOccurrence[];
 }
 
-function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOptions): Warning[] {
+function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOptions, add: Add): void {
   const acc = new Map<string, WarningAccumulator>();
   for (const group of groups.values()) {
     for (const occ of patternOccurrences(group)) {
-      const info = (occ.events[0] as QueryEvent).info;
+      const info = (occ.compared[0] as QueryEvent).info;
       const endpoint = endpointOf(group.request);
       let kind: WarningKind | undefined;
       if (
-        occ.repeats >= o.nPlusOne.minRepeats &&
-        occ.distinct >= o.nPlusOne.minDistinctParameterSets &&
-        !exemptAsPagination(occ, o) &&
+        repeatsPerRow(occ, o.nPlusOne) &&
+        !info.nPlusOneIgnored &&
         !matchesAny(o.nPlusOne.ignore, info.fingerprint, info.sql, endpoint)
       ) {
         kind = 'possible-n-plus-one';
@@ -398,9 +452,11 @@ function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOpt
     }
   }
 
-  const warnings: Warning[] = [];
+  const firstOf = (occ: PatternOccurrence): number => (occ.compared[0] as QueryEvent).id;
   for (const a of acc.values()) {
-    const occ = [...a.occurrences].sort((x, y) => y.request.startedAt - x.request.startedAt);
+    const occ = [...a.occurrences].sort((x, y) => y.request.startedAt - x.request.startedAt || firstOf(x) - firstOf(y));
+    let first = Infinity;
+    for (const x of occ) first = Math.min(first, firstOf(x));
     const maxRepeats = maxOf(occ, (x) => x.repeats);
     const maxDistinct = maxOf(occ, (x) => x.distinct);
     const maxIdentical = maxOf(occ, (x) => x.maxIdentical);
@@ -416,7 +472,7 @@ function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOpt
     }));
     const requestsWord = occ.length === 1 ? 'request' : 'requests';
     if (a.kind === 'possible-n-plus-one') {
-      warnings.push({
+      add(first, {
         id: warningId(a.kind, a.fingerprint, a.endpoint),
         kind: a.kind,
         severity: 'warning',
@@ -443,7 +499,7 @@ function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOpt
         },
       });
     } else {
-      warnings.push({
+      add(first, {
         id: warningId(a.kind, a.fingerprint, a.endpoint),
         kind: a.kind,
         severity: 'info',
@@ -466,17 +522,13 @@ function detectPatternWarnings(groups: Map<string, RequestGroup>, o: ResolvedOpt
       });
     }
   }
-  return warnings;
 }
 
-function fingerprintWarnings(fp: FingerprintStats, events: QueryEvent[], o: ResolvedOptions): Warning[] {
-  const out: Warning[] = [];
+function fingerprintWarnings(fp: FingerprintStats, events: QueryEvent[], o: ResolvedOptions, add: Add): void {
   if (fp.slowCount > 0) {
-    const slowest = events
-      .filter((e) => e.slow)
-      .sort((a, b) => b.durationMs - a.durationMs)
-      .slice(0, 5);
-    out.push({
+    const slow = events.filter((e) => e.slow);
+    const slowest = [...slow].sort((a, b) => b.durationMs - a.durationMs).slice(0, 5);
+    add((slow[0] as QueryEvent).id, {
       id: warningId('slow-query', fp.fingerprint),
       kind: 'slow-query',
       severity: 'warning',
@@ -512,7 +564,7 @@ function fingerprintWarnings(fp: FingerprintStats, events: QueryEvent[], o: Reso
     const category = latest.error?.category ?? 'unknown';
     // The fallback row has no labels: no single category describes it (R-4).
     const ungrouped = fp.sqlWithheld && !fp.failureGroup;
-    out.push({
+    add((failed[0] as QueryEvent).id, {
       id: warningId('query-error', fp.fingerprint),
       kind: 'query-error',
       severity: 'warning',
@@ -552,7 +604,6 @@ function fingerprintWarnings(fp: FingerprintStats, events: QueryEvent[], o: Reso
       },
     });
   }
-  return out;
 }
 
 function computeFingerprintStats(events: QueryEvent[]): Map<string, { stats: FingerprintStats; events: QueryEvent[] }> {
@@ -618,7 +669,8 @@ function computeFingerprintStats(events: QueryEvent[]): Map<string, { stats: Fin
 }
 
 function computeEndpointStats(requests: RequestContext[], events: QueryEvent[], warnings: Warning[]): EndpointStats[] {
-  type Bucket = { reqs: RequestContext[]; slow: number; errors: number; queries: number; dbTime: number };
+  /** `first`: the first request seen, whose method and route describe an endpoint without finished requests. */
+  type Bucket = { first: RequestContext; reqs: RequestContext[]; slow: number; errors: number; queries: number; dbTime: number };
   const byEndpoint = new Map<string, Bucket>();
   const bucketOf = new Map<RequestContext, Bucket>(); // endpointOf builds a string; once per request
   const get = (r: RequestContext) => {
@@ -626,7 +678,7 @@ function computeEndpointStats(requests: RequestContext[], events: QueryEvent[], 
     if (v) return v;
     const key = endpointOf(r);
     v = byEndpoint.get(key);
-    if (!v) byEndpoint.set(key, (v = { reqs: [], slow: 0, errors: 0, queries: 0, dbTime: 0 }));
+    if (!v) byEndpoint.set(key, (v = { first: r, reqs: [], slow: 0, errors: 0, queries: 0, dbTime: 0 }));
     bucketOf.set(r, v);
     return v;
   };
@@ -649,7 +701,7 @@ function computeEndpointStats(requests: RequestContext[], events: QueryEvent[], 
 
   const out: EndpointStats[] = [];
   for (const [endpoint, v] of byEndpoint) {
-    const sample = v.reqs[0] ?? events.find((e) => e.request && endpointOf(e.request) === endpoint)?.request;
+    const sample = v.reqs[0] ?? v.first;
     const finished = v.reqs;
     const qpr = finished.map((r) => r.queryCount);
     const db = finished.map((r) => r.dbTimeMs).sort((a, b) => a - b);
@@ -662,9 +714,9 @@ function computeEndpointStats(requests: RequestContext[], events: QueryEvent[], 
     const n = finished.length;
     out.push({
       endpoint,
-      method: sample?.method ?? '',
-      route: sample ? (sample.route ?? sample.path) : endpoint,
-      routeMatched: Boolean(sample?.route),
+      method: sample.method,
+      route: sample.route ?? sample.path,
+      routeMatched: Boolean(sample.route),
       requests: n,
       queries: v.queries,
       avgQueriesPerRequest: n ? round(qpr.reduce((s, x) => s + x, 0) / n) : 0,
@@ -728,7 +780,15 @@ function timeline(events: QueryEvent[], wallClockNow: number): { bucketMs: numbe
   };
 }
 
+interface AnalysisScope {
+  complete: boolean;
+  retainedEvents: number;
+  retainedRequests: number;
+  estimatedBuildBytes: number;
+}
+
 interface Analysis {
+  scope: AnalysisScope;
   events: QueryEvent[];
   requests: RequestContext[];
   fps: Map<string, { stats: FingerprintStats; events: QueryEvent[] }>;
@@ -743,7 +803,62 @@ interface Analysis {
  * work. With `maxAgeMs` (the dashboard handler), also reused while it is younger than that and the
  * store has not been cleared, so that new queries do not trigger a new analysis per request.
  */
-const analysisCache = new WeakMap<EventStore, { version: string; generation: number; at: number; options: ResolvedOptions; analysis: Analysis }>();
+const analysisCache = new WeakMap<EventStore, { version: string; generation: number; at: number; options: ResolvedOptions; analysis: Analysis; bytes: number }>();
+
+/**
+ * Accounted bytes of a cached analysis (M2): per fingerprint (its statistics and list of events), per event (its place
+ * in the copied lists) and per request record. Rounded up from heap measurements on Node.js 22 (about 730 to 790 bytes
+ * per fingerprint, 16 per event); an estimate, not a measurement.
+ */
+export const ANALYSIS_BYTE_ESTIMATES = { fingerprint: 1024, event: 32, request: 128 } as const;
+
+/**
+ * Estimated working set of building one analysis (M3): what the build allocates, garbage included, per analyzed
+ * event, fingerprint and request, plus a fixed part. Set above the largest allocation measured per analyzed event on
+ * Node.js 22.22.3 and 24.22.2 with no collection during the build: up to 2.74 KB per event of a distinct fingerprint
+ * (one build of 31 961 such events allocated between 38 and 86 MB in repeated runs, depending on how far the JIT had
+ * optimized the analysis), 0.6 KB per event of a repeated one, 3.7 KB per request with its events (M3 report). An
+ * estimate: one build can allocate more, and it is no limit on process memory.
+ */
+export const ANALYSIS_BUILD_BYTE_ESTIMATES = { event: 1152, fingerprint: 1792, request: 2048, base: 65_536 } as const;
+
+/** Estimated build working set for `events` events, at most `fingerprints` distinct, and `requests` requests. */
+export function analysisBuildBytes(events: number, fingerprints: number, requests: number): number {
+  const e = ANALYSIS_BUILD_BYTE_ESTIMATES;
+  return e.base + e.event * events + e.fingerprint * Math.min(events, fingerprints) + e.request * requests;
+}
+
+/**
+ * The newest `k` events whose analysis fits `budget`, with the requests that started within them (M3). Conservative:
+ * every event of the window may be a distinct fingerprint (up to the store's count) and may bring one request.
+ */
+function analysisWindow(events: QueryEvent[], requests: RequestContext[], fingerprints: number, budget: number): { events: QueryEvent[]; requests: RequestContext[] } {
+  let lo = 0;
+  let hi = events.length;
+  const fits = (k: number) => analysisBuildBytes(k, fingerprints, Math.min(k, requests.length)) <= budget;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  const windowEvents = events.slice(events.length - lo);
+  const from = windowEvents[0]?.startedAt;
+  let windowRequests: RequestContext[] = [];
+  if (from !== undefined) {
+    const later = requests.filter((r) => r.startedAt >= from);
+    windowRequests = later.length > lo ? later.slice(later.length - lo) : later;
+  }
+  return { events: windowEvents, requests: windowRequests };
+}
+
+/**
+ * Accounted bytes of the analysis now cached for `store`, 0 when none is (M2). The cache has a budget of its own, equal
+ * to `maxRetainedBytes` and separate from it: an analysis estimated above it is used for the call that built it and not
+ * kept (`analysisNotCached`), so the next snapshot or details request builds it again.
+ */
+export function cachedAnalysisBytes(store: EventStore): number {
+  return analysisCache.get(store)?.bytes ?? 0;
+}
 
 /** Drops the retained analysis of `store` (called by `SQLOrbit.close()`). */
 export function releaseAnalysis(store: EventStore): void {
@@ -760,19 +875,37 @@ function analyze(store: EventStore, o: ResolvedOptions, now = Date.now(), maxAge
   ) {
     return cached.analysis;
   }
-  const events = store.getEvents();
-  const requests = store.getRequests();
+  const allEvents = store.getEvents();
+  const allRequests = store.getRequests();
+  const estimatedBuildBytes = analysisBuildBytes(allEvents.length, store.fingerprintCount, allRequests.length);
+  const complete = estimatedBuildBytes <= o.maxAnalysisBytes;
+  const { events, requests } = complete ? { events: allEvents, requests: allRequests } : analysisWindow(allEvents, allRequests, store.fingerprintCount, o.maxAnalysisBytes);
+  if (!complete) store.counters.analysisPartial++;
   const fps = computeFingerprintStats(events);
-  const warnings = detectPatternWarnings(groupByRequest(events), o);
-  for (const { stats, events: list } of fps.values()) warnings.push(...fingerprintWarnings(stats, list, o));
+  const warnings: Warning[] = [];
+  const began = new Map<Warning, number>();
+  const add: Add = (first, warning) => {
+    warnings.push(warning);
+    began.set(warning, first);
+  };
+  detectPatternWarnings(groupByRequest(events), o, add);
+  for (const { stats, events: list } of fps.values()) fingerprintWarnings(stats, list, o, add);
   for (const w of warnings) {
     const fp = fps.get(w.fingerprint);
     if (fp && !fp.stats.warningKinds.includes(w.kind)) fp.stats.warningKinds.push(w.kind);
   }
   const severityRank = { warning: 0, info: 1 } as const;
   const kindRank: Record<WarningKind, number> = { 'possible-n-plus-one': 0, 'query-error': 1, 'slow-query': 2, 'repeated-identical-query': 3 };
-  warnings.sort((a, b) => severityRank[a.severity] - severityRank[b.severity] || kindRank[a.kind] - kindRank[b.kind] || b.evidence.occurrences - a.evidence.occurrences);
+  // A complete order: which of equal findings the snapshot shows, when it does not show all, depends on the executions that make them and on nothing else.
+  warnings.sort(
+    (a, b) =>
+      severityRank[a.severity] - severityRank[b.severity] ||
+      kindRank[a.kind] - kindRank[b.kind] ||
+      b.evidence.occurrences - a.evidence.occurrences ||
+      (began.get(a) as number) - (began.get(b) as number),
+  );
   const analysis: Analysis = {
+    scope: { complete, retainedEvents: allEvents.length, retainedRequests: allRequests.length, estimatedBuildBytes },
     events,
     requests,
     fps,
@@ -780,14 +913,21 @@ function analyze(store: EventStore, o: ResolvedOptions, now = Date.now(), maxAge
     endpoints: computeEndpointStats(requests, events, warnings),
     all: summarize(events.map((e) => e.durationMs)),
   };
-  analysisCache.set(store, { version, generation: store.generation, at: now, options: o, analysis });
+  const bytes = ANALYSIS_BYTE_ESTIMATES.fingerprint * fps.size + ANALYSIS_BYTE_ESTIMATES.event * events.length + ANALYSIS_BYTE_ESTIMATES.request * requests.length;
+  if (bytes <= o.maxAnalysisBytes) {
+    analysisCache.set(store, { version, generation: store.generation, at: now, options: o, analysis, bytes });
+  } else {
+    // Over its budget: not kept. The previous analysis, older than this one, is not kept either.
+    analysisCache.delete(store);
+    store.counters.analysisNotCached++;
+  }
   return analysis;
 }
 
 /**
  * Bounds of the snapshot response. The list views show one line of SQL per row; full SQL,
- * evidence and executions come from the details endpoints. Summary counts always cover
- * everything retained.
+ * evidence and executions come from the details endpoints. Summary counts cover everything
+ * analyzed: all retained data unless `analysis.complete` is false (M3).
  */
 export const SNAPSHOT_LIMITS = { fingerprints: 1000, warnings: 500, endpoints: 500, sqlPreviewChars: 400 } as const;
 
@@ -795,8 +935,20 @@ function preview(sql: string): string {
   return truncateSql(sql, SNAPSHOT_LIMITS.sqlPreviewChars).sql;
 }
 
-export function buildSnapshot(store: EventStore, o: ResolvedOptions, now = Date.now()): Snapshot {
-  const { events, requests, fps, warnings, endpoints, all } = analyze(store, o, now);
+/** In-flight adapter entries for the snapshot's `resources` (M2); SQLOrbit.snapshot() passes its own. */
+export interface PendingView {
+  size: number;
+  max: number;
+}
+
+export function buildSnapshot(
+  store: EventStore,
+  o: ResolvedOptions,
+  now = Date.now(),
+  pending: PendingView = { size: 0, max: o.maxPendingQueries },
+  collection: CollectionStatus | null = null,
+): Snapshot {
+  const { scope, events, requests, fps, warnings, endpoints, all } = analyze(store, o, now);
   const shownWarnings = warnings.slice(0, SNAPSHOT_LIMITS.warnings).map((w) => ({
     ...w,
     sql: preview(w.sql),
@@ -821,7 +973,12 @@ export function buildSnapshot(store: EventStore, o: ResolvedOptions, now = Date.
       nPlusOneMinRepeats: o.nPlusOne.minRepeats,
       nPlusOneMinDistinctParameterSets: o.nPlusOne.minDistinctParameterSets,
       repeatedIdenticalMinRepeats: o.repeatedIdentical.minRepeats,
+      maxRetainedBytes: o.maxRetainedBytes,
+      maxPendingQueries: o.maxPendingQueries,
+      profile: o.profile,
+      capture: o.capture,
     },
+    coverage: coverageOf(o, store.counters, collection, scope.complete),
     window: {
       from: events[0]?.startedAt ?? null,
       to: events[events.length - 1]?.startedAt ?? null,
@@ -830,6 +987,17 @@ export function buildSnapshot(store: EventStore, o: ResolvedOptions, now = Date.
       retainedFingerprints: fps.size,
     },
     counters: { ...store.counters },
+    resources: { retainedBytes: store.retainedBytes, maxRetainedBytes: store.maxRetainedBytes, pendingQueries: pending.size, maxPendingQueries: pending.max },
+    analysis: {
+      complete: scope.complete,
+      analyzedEvents: events.length,
+      analyzedRequests: requests.length,
+      retainedEvents: scope.retainedEvents,
+      retainedRequests: scope.retainedRequests,
+      estimatedBuildBytes: scope.estimatedBuildBytes,
+      maxAnalysisBytes: o.maxAnalysisBytes,
+    },
+    collection,
     summary: {
       totalQueries: events.length,
       slowQueries: events.filter((e) => e.slow).length,
@@ -873,9 +1041,11 @@ export function requestDetails(store: EventStore, o: ResolvedOptions, requestId:
   const events = store.getEvents().filter((e) => e.request?.id === requestId);
   const request = events[0]?.request ?? store.getRequests().find((r) => r.id === requestId);
   if (!request) return undefined;
+  const warnings: Warning[] = [];
+  detectPatternWarnings(new Map([[request.id, { request, events }]]), o, (_, warning) => warnings.push(warning));
   return {
     request: toRequestView(request),
     queries: events.map((e) => ({ ...toExecution(e), fingerprint: e.info.fingerprint, sql: e.info.sql, sqlWithheld: e.info.sqlWithheld, ...(e.info.structureWithheld ? { structureWithheld: true } : {}), ...(e.info.failureGroup ? { failureGroup: e.info.failureGroup } : {}), statementType: e.info.statementType })),
-    warnings: detectPatternWarnings(new Map([[request.id, { request, events }]]), o),
+    warnings,
   };
 }

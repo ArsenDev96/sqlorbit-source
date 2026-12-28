@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/mysql2",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "mysql2 instrumentation for SQLOrbit through mysql2's official diagnostics_channel tracing (no patching).",
   "license": "MIT",
   "repository": {
@@ -31,10 +31,10 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2"
   },
   "peerDependencies": {
-    "mysql2": "^3.22.0"
+    "mysql2": "^3.25.0"
   },
   "peerDependenciesMeta": {
     "mysql2": {
@@ -42,6 +42,6 @@
     }
   },
   "devDependencies": {
-    "mysql2": "^3.24.6"
+    "mysql2": "^3.27.0"
   }
 }

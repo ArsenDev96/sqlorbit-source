@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/typeorm",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "TypeORM instrumentation for SQLOrbit, using TypeORM's public beforeQuery/afterQuery subscriber hooks.",
   "license": "MIT",
   "repository": {
@@ -31,13 +31,13 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2"
   },
   "peerDependencies": {
     "typeorm": "^0.3.31 || ^1.1.2"
   },
   "devDependencies": {
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "typeorm": "1.1.2"
   }
 }

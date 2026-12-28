@@ -194,7 +194,6 @@ describe('D3 retest: finding a SET statement', () => {
       'ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4',
       'ALTER DATABASE d CHARACTER SET utf8mb4',
       'CREATE TABLE t (a SET(?, ?), b VARCHAR(?) CHARACTER SET utf8mb4)',
-      'CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET NULL ON UPDATE SET DEFAULT)',
       'ALTER TABLE t ADD COLUMN a SET(?, ?)',
       'SELECT CAST(a AS CHAR CHARACTER SET utf8mb4) FROM t',
       'SELECT CONVERT(a, CHAR CHARACTER SET utf8mb4) FROM t',
@@ -215,6 +214,9 @@ describe('D3 retest: finding a SET statement', () => {
       'CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR ? UPDATE t SET a = b; END',
       'CREATE PROCEDURE p() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE ? SET MESSAGE_TEXT = ?; END',
     ]) assertKeptOrWithheld(my(sql), sql, sql);
+    // SC-1: an unquoted NULL is always a value.
+    const action = 'CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES p (id) ON DELETE SET NULL ON UPDATE SET DEFAULT)';
+    assertKeptOrWithheld(my(action), action.replace('NULL', '?'), action);
   });
 
   it('gives statements that differ only in the value one fingerprint', () => {

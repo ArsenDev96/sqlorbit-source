@@ -12,20 +12,26 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 // ---------------------------------------------------------------------------------------------------
-// Release-authorization names shared by the public and the private side (Step 283, O-4, PROPOSED, NOT ADOPTED).
-// The EBSA-001 authorization check itself is private-only; the public side needs only these names: where the private
-// release commit keeps the policy text and the approval manifest (read by the private side only), which variable carries
-// the owner's allowed signers, and the ten gate identifiers a release binding states as passed.
+// Release-authorization names shared by the public and the private side (RELEASE_POLICY.md, an internal document). The
+// authorization check itself (authorization.private.mjs) is private-only; the public side needs only these names: where the
+// private release commit keeps the policy and the owner's approval, which variable carries the owner's allowed signers (its
+// name is kept from 0.1.0-alpha.1, because the repository setting has it), and the checks a release binding states as passed.
 
-export const POLICY_PATH = 'EBSA-001.md';
-export const EVIDENCE_ROOT = 'docs/security-verification/ebsa-001/';
+export const POLICY_PATH = 'RELEASE_POLICY.md';
+export const EVIDENCE_ROOT = 'docs/release/';
 export const APPROVAL_PATH = `${EVIDENCE_ROOT}approval.json`;
 export const SIGNERS_ENV = 'SQLORBIT_EBSA_OWNER_SIGNERS';
-export const GATES = Object.freeze(['E1', 'E2', 'E3', 'E4', 'E5', 'E6', 'E7', 'E8', 'E9', 'E10']);
+export const GATES = Object.freeze(['owner-signature', 'policy', 'change-class', 'security-properties', 'findings', 'statements']);
 /** The function whose result on the private release commit a release binding carries. */
 export const AUTHORIZATION_FUNCTION = 'releaseAuthorizationProblems';
 
 const SHA1_HEX = /^[0-9a-f]{40}$/;
+
+/** The commits whose files are read in one step: at most this many bytes, so a large repository is not loaded whole. */
+const BATCH_LIMIT = 8 * 1024 * 1024;
+/** A path Git resolves to exactly the tree entry of that name ("./x", "a//b" and the like are left to Git). */
+const PLAIN_PATH = /^(?!.*(?:^|\/)\.{0,2}(?:\/|$))[^\\\0]+$/;
+const gitBlobId = (content) => createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex');
 
 /** Git, read-only, on Git objects only (never the working tree, so a local edit cannot change a result). */
 export function gitRepository(repo, { program = 'git' } = {}) {
@@ -38,18 +44,71 @@ export function gitRepository(repo, { program = 'git' } = {}) {
       return false;
     }
   };
-  return {
-    isCommit: (sha) => SHA1_HEX.test(sha) && ok(['cat-file', '-e', `${sha}^{commit}`]),
-    isAncestor: (a, b) => ok(['merge-base', '--is-ancestor', a, b]),
-    changedFiles: (a, b) => run(['diff', '--name-only', '--no-renames', '-z', a, b]).split('\0').filter(Boolean),
-    blob(sha, path) {
-      try {
-        return run(['cat-file', 'blob', `${sha}:${path}`], 'buffer');
-      } catch {
-        return null;
+  /**
+   * An answer about commits named by their full ids, kept for the life of this object: such an answer cannot change (a
+   * signature is judged for one text of allowed signers). An error, a plain "no" and an answer about any other name (a branch,
+   * HEAD, an abbreviated id) are asked again every time.
+   */
+  const answers = new Map();
+  const settled = (names, key, ask) => {
+    if (!names.every((name) => SHA1_HEX.test(name))) return ask();
+    const id = JSON.stringify([...names, ...key]);
+    if (answers.has(id)) return answers.get(id);
+    const answer = ask();
+    if (answer) answers.set(id, answer);
+    return answer;
+  };
+  const readBlob = (sha, path) => {
+    try {
+      return run(['cat-file', 'blob', `${sha}:${path}`], 'buffer');
+    } catch {
+      return null;
+    }
+  };
+  /**
+   * The files of a commit named by its full id, read with two Git processes instead of one per file: a process start
+   * costs about 20 to 30 ms on Windows, and an authorization check reads some sixty files. Such a commit cannot change, so
+   * the answers are those of `readBlob`. Every content is checked against its Git object id. Null (the files are then
+   * read one by one) when the commit is too large, or when anything about the listing or a content is not as expected.
+   */
+  const commits = new Map();
+  const readCommit = (sha) => {
+    try {
+      const entries = run(['ls-tree', '-r', '-l', '-z', sha]).split('\0').filter(Boolean).map((line) => /^\d{6} (\w+) ([0-9a-f]{40}) +(\d+|-)\t([\s\S]+)$/.exec(line));
+      if (entries.some((e) => e === null)) return null;
+      const blobs = entries.filter((e) => e[1] === 'blob');
+      if (blobs.reduce((sum, e) => sum + Number(e[3]), 0) > BATCH_LIMIT) return null;
+      const ids = [...new Set(blobs.map((e) => e[2]))];
+      const out = ids.length === 0 ? Buffer.alloc(0) : execFileSync(program, ['-C', repo, 'cat-file', '--batch'], { input: `${ids.join('\n')}\n`, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 });
+      const contents = new Map();
+      let at = 0;
+      for (const id of ids) {
+        const end = out.indexOf(10, at);
+        const header = /^([0-9a-f]{40}) blob (\d+)$/.exec(out.toString('latin1', at, end));
+        if (end < 0 || header?.[1] !== id) return null;
+        const content = Buffer.from(out.subarray(end + 1, end + 1 + Number(header[2])));
+        if (gitBlobId(content) !== id) return null;
+        contents.set(id, content);
+        at = end + 1 + content.length + 1;
       }
+      return at === out.length ? new Map(blobs.map((e) => [e[4], contents.get(e[2])])) : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    isCommit: (sha) => SHA1_HEX.test(sha) && settled([sha], ['commit'], () => ok(['cat-file', '-e', `${sha}^{commit}`])),
+    isAncestor: (a, b) => settled([a, b], ['ancestor'], () => ok(['merge-base', '--is-ancestor', a, b])),
+    changedFiles: (a, b) => [...settled([a, b], ['changed'], () => run(['diff', '--name-only', '--no-renames', '-z', a, b]).split('\0').filter(Boolean))],
+    blob(sha, path) {
+      if (!SHA1_HEX.test(sha) || !PLAIN_PATH.test(path)) return readBlob(sha, path);
+      if (!commits.has(sha)) commits.set(sha, readCommit(sha));
+      const files = commits.get(sha);
+      if (files === null) return readBlob(sha, path);
+      const content = files.get(path);
+      return content === undefined ? null : Buffer.from(content);
     },
-    commitDate: (sha) => run(['log', '-1', '--format=%cs', sha]).trim(),
+    commitDate: (sha) => settled([sha], ['date'], () => run(['log', '-1', '--format=%cs', sha]).trim()),
     tree(sha) {
       try {
         return run(['rev-parse', '--verify', `${sha}^{tree}`]).trim();
@@ -57,27 +116,32 @@ export function gitRepository(repo, { program = 'git' } = {}) {
         return null;
       }
     },
-    lastChange: (sha, path) => run(['log', '-1', '--format=%H', sha, '--', path]).trim(),
-    signature(sha, signers) {
-      const dir = mkdtempSync(join(tmpdir(), 'sqlorbit-ebsa-'));
-      try {
-        const file = join(dir, 'allowed_signers');
-        writeFileSync(file, signers.endsWith('\n') ? signers : `${signers}\n`);
-        const config = ['-c', 'gpg.format=ssh', '-c', `gpg.ssh.allowedSignersFile=${file}`];
-        const [status, signer, fingerprint] = run([...config, 'log', '-1', '--format=%G?%x1f%GS%x1f%GF', sha]).trim().split('\x1f');
-        const verified = status === 'G' && ok([...config, 'verify-commit', sha]);
-        return { status, signer, fingerprint, verified };
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    },
+    lastChange: (sha, path) => settled([sha], ['last-change', path], () => run(['log', '-1', '--format=%H', sha, '--', path]).trim()),
+    signature: (sha, signers) => ({ ...settled([sha], ['signature', signers], () => readSignature(sha, signers)) }),
   };
+  function readSignature(sha, signers) {
+    const dir = mkdtempSync(join(tmpdir(), 'sqlorbit-ebsa-'));
+    try {
+      const file = join(dir, 'allowed_signers');
+      writeFileSync(file, signers.endsWith('\n') ? signers : `${signers}\n`);
+      const config = ['-c', 'gpg.format=ssh', '-c', `gpg.ssh.allowedSignersFile=${file}`];
+      const [status, signer, fingerprint] = run([...config, 'log', '-1', '--format=%G?%x1f%GS%x1f%GF', sha]).trim().split('\x1f');
+      const verified = status === 'G' && ok([...config, 'verify-commit', sha]);
+      return { status, signer, fingerprint, verified };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 }
 
 export const NPM_REGISTRY = 'https://registry.npmjs.org/';
-/** Owner decision (RELEASING.md): every publication uses this dist-tag until the release line changes. */
-export const RELEASE_TAG = 'alpha';
-export const ALPHA_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-alpha\.(0|[1-9]\d*)$/;
+/** The versions a release may have: X.Y.Z-alpha.N, X.Y.Z-beta.N and X.Y.Z. */
+export const RELEASE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(alpha|beta)\.(?:0|[1-9]\d*))?$/;
+/** The one npm dist-tag of a version: alpha, beta, or latest for a stable version. Null for any other text. */
+export function releaseTag(version) {
+  const m = RELEASE_VERSION.exec(version ?? '');
+  return m ? m[1] ?? 'latest' : null;
+}
 
 export class ReleaseError extends Error {
   constructor(code, message) {
@@ -141,53 +205,86 @@ export function lockstepProblems(packages, version) {
   return problems;
 }
 
-/** The release line is alpha only: `X.Y.Z-alpha.N` published under `alpha`, never under `latest`. */
+/** The version decides the dist-tag: a pre-release is never published under `latest`, nor a stable version under another tag. */
 export function releaseProblems({ version, tag }) {
-  const problems = [];
-  if (!ALPHA_VERSION.test(version ?? '')) problems.push(`version ${version} is not X.Y.Z-alpha.N`);
-  if (tag !== RELEASE_TAG) problems.push(`dist-tag ${tag} is not "${RELEASE_TAG}"`);
-  return problems;
+  const expected = releaseTag(version);
+  if (expected === null) return [`version ${version} is not X.Y.Z-alpha.N, X.Y.Z-beta.N or X.Y.Z`];
+  return tag === expected ? [] : [`dist-tag ${tag} is not "${expected}", the tag of ${version}`];
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Release gates (RELEASE_CRITERIA.md, section 8)
+// CI
 
-const GATE_MET = /^(\*\*(Resolved|Closed)\*\*|(Criteria met|Done)\b)/;
+const LINUX_STEPS = Object.freeze([
+  'Typecheck and build', 'Pinned privacy scanners (by digest)', 'Unit, security and CI-coverage tests', 'Integration tests (PostgreSQL + MariaDB + SQLite; all nine database integrations)',
+  'Chromium end-to-end tests', 'Clean installation test (NestJS app)', 'Dependency security gate',
+]);
+const STANDALONE_STEPS = Object.freeze([
+  ...['pg', 'Knex', 'Sequelize', 'MikroORM', 'Prisma', 'Drizzle', 'Kysely'].map((x) => `Plain Node.js + ${x}`), 'Packed packages, README examples (PostgreSQL + MariaDB)',
+]);
+const MYSQL_STEPS = Object.freeze(['Integration tests (PostgreSQL + MySQL + SQLite; coverage profile integration-mysql)']);
+const compat = (node, suites, ...more) => Object.freeze(['Build', `Node.js ${node} for the tests`, ...more, `Library versions (${suites})`]);
+/**
+ * Every job of .github/workflows/ci.yml on a release candidate, with the steps that must have succeeded in it. A run can
+ * end in success although a job or a step in it was skipped, so the run's own conclusion is not enough.
+ * tests/ci/release-workflow.test.mjs compares this list with the workflow: neither can change alone.
+ */
+export const CI_JOBS = Object.freeze({
+  'Linux · Node 22': LINUX_STEPS,
+  'Linux · Node 24': LINUX_STEPS,
+  'Standalone installs · Node 22': STANDALONE_STEPS,
+  'Standalone installs · Node 24': STANDALONE_STEPS,
+  'Compat · TypeORM, pg, mysql2, Knex, Sequelize · Node 22.0.0': compat('22.0.0', 'pg mysql2 knex sequelize', 'TypeORM 0.3.31'),
+  'Compat · MikroORM 6 and 7 · Node 22.17.0': compat('22.17.0', 'mikro-orm'),
+  'Compat · Prisma 6 and 7 · Node 22.12.0': compat('22.12.0', 'prisma'),
+  'Compat · Drizzle, Kysely and NestJS · Node 24.0.0': compat('24.0.0', 'drizzle kysely nestjs'),
+  'Encoding · MariaDB and MySQL': Object.freeze(['Run npm run test:encoding']),
+  'Integration · MySQL 8.0': MYSQL_STEPS,
+  'Integration · MySQL 8.4': MYSQL_STEPS,
+  'Windows · Node 22': Object.freeze(['Typecheck and build', 'Unit, security and CI-coverage tests']),
+});
+/** The steps the workflow skips on purpose, each with the jobs that must run it. */
+export const CI_CONDITIONAL_STEPS = Object.freeze({ 'TypeORM 0.3.31': Object.freeze(['Compat · TypeORM, pg, mysql2, Knex, Sequelize · Node 22.0.0']) });
 
 /**
- * Reads the gate table. G13 (CI on the release commit) is checked against the CI run itself, so it is
- * reported as `ci`; every other gate must be resolved, closed or done. A table that lacks G1 to G13 is a
- * failure, not a pass, and so is a gate listed more than once: a second row must not override the first.
+ * Why CI does not cover exactly this commit (needs `actions: read`); an empty list is the only pass. The run is the
+ * latest one of the CI workflow that the push of this commit to `branch` started. An earlier success does not outweigh a
+ * later failure, and a pull request, a manual start or another branch does not count.
  */
-export function gateStatus(markdown) {
-  const rows = new Map();
-  const count = new Map();
-  for (const line of markdown.split(/\r?\n/)) {
-    const cells = line.split(/(?<!\\)\|/).map((c) => c.trim());
-    if (cells.length >= 6 && /^G\d+$/.test(cells[1])) {
-      rows.set(cells[1], cells[4]);
-      count.set(cells[1], (count.get(cells[1]) ?? 0) + 1);
+export async function ciProblems({ repository, sha, branch, token, fetch = globalThis.fetch, workflow = 'ci.yml', api = 'https://api.github.com' }) {
+  const get = async (path, what) => {
+    const res = await fetch(`${api}/repos/${repository}/actions/${path}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' } });
+    if (!res.ok) throw new ReleaseError('ci-status', `GitHub API answered ${res.status} for the ${what} of ${sha}`);
+    return res.json();
+  };
+  const list = (body, key, what) => {
+    if (!Array.isArray(body?.[key]) || !(body.total_count <= body[key].length)) throw new ReleaseError('ci-status', `GitHub API gave no complete list of the ${what} of ${sha}`);
+    return body[key];
+  };
+  const runs = list(await get(`workflows/${workflow}/runs?head_sha=${sha}&event=push&branch=${encodeURIComponent(branch)}&per_page=100`, 'CI runs'), 'workflow_runs', 'CI runs')
+    .filter((r) => r?.head_sha === sha && r.event === 'push' && r.head_branch === branch && String(r.path).split('@')[0] === `.github/workflows/${workflow}` && r.repository?.full_name === repository && r.head_repository?.full_name === repository);
+  if (!runs.length) return [`no CI run of ${workflow} for the push of ${sha} to ${branch}`];
+  const run = runs.reduce((a, b) => (b.run_number > a.run_number ? b : a));
+  if (run.status !== 'completed' || run.conclusion !== 'success') return [`the latest CI run ${run.id} for ${sha} is ${run.status}, ${run.conclusion ?? 'without a conclusion'}`];
+  // `latest`: the last execution of each job, so a job that was run again counts once.
+  const all = list(await get(`runs/${run.id}/jobs?filter=latest&per_page=100`, 'CI jobs'), 'jobs', 'CI jobs');
+  const problems = [];
+  for (const [name, required] of Object.entries(CI_JOBS)) {
+    const found = all.filter((j) => j?.name === name);
+    const at = `CI run ${run.id}, job "${name}"`;
+    if (found.length !== 1) { problems.push(`${at}: ${found.length ? 'found more than once' : 'missing'}`); continue; }
+    const [job] = found;
+    if (job.run_id !== run.id || job.head_sha !== sha) { problems.push(`${at}: belongs to another run or commit`); continue; }
+    if (job.status !== 'completed' || job.conclusion !== 'success') { problems.push(`${at}: ${job.conclusion ?? job.status}`); continue; }
+    const steps = Array.isArray(job.steps) ? job.steps : [];
+    for (const s of required) if (!steps.some((x) => x?.name === s)) problems.push(`${at}: step "${s}" missing`);
+    for (const s of steps) {
+      // What an action does after the job ("Post ...") is not a check, and may have nothing to do.
+      const mayBeSkipped = !required.includes(s?.name) && (Object.hasOwn(CI_CONDITIONAL_STEPS, s?.name) || /^Post /.test(s?.name));
+      if (s?.conclusion !== 'success' && !(s?.conclusion === 'skipped' && mayBeSkipped)) problems.push(`${at}: step "${s?.name}" ${s?.conclusion ?? 'without a conclusion'}`);
     }
   }
-  const gates = [];
-  for (let n = 1; n <= 13; n++) {
-    const gate = `G${n}`;
-    const status = rows.get(gate);
-    if (status === undefined) gates.push({ gate, state: 'missing' });
-    else if (count.get(gate) > 1) gates.push({ gate, state: 'open', status: `listed ${count.get(gate)} times; exactly one row is allowed` });
-    else if (gate === 'G13') gates.push({ gate, state: 'ci' });
-    else gates.push({ gate, state: GATE_MET.test(status) ? 'met' : 'open', status: status.slice(0, 60) });
-  }
-  return gates;
-}
-
-/** G13: a successful run of the CI workflow for exactly this commit (needs `actions: read`). */
-export async function ciSucceeded({ repository, sha, token, fetch = globalThis.fetch, workflow = 'ci.yml', api = 'https://api.github.com' }) {
-  const url = `${api}/repos/${repository}/actions/workflows/${workflow}/runs?head_sha=${sha}&status=success&per_page=20`;
-  const res = await fetch(url, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' } });
-  if (!res.ok) throw new ReleaseError('ci-status', `GitHub API answered ${res.status} for the CI runs of ${sha}`);
-  const body = await res.json();
-  return (body.workflow_runs ?? []).some((r) => r.head_sha === sha && r.conclusion === 'success');
+  return problems;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -310,7 +407,7 @@ async function withRetry(fn, { attempts, delayMs, wait }) {
  * - **after a failure** no later package is attempted, so no package is published before its
  *   dependencies.
  *
- * `latest` is never set by this code. On a package's first publication npm may point it at the new
+ * `latest` is set only by a stable version. On a pre-release package's first publication npm may point it at the new
  * version (reported as a warning); otherwise a changed `latest`, or any other tag change, stops the
  * release. Dist-tags are only checked, never changed: fixing one is a manual, reviewed step.
  */

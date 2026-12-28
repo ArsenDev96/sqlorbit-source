@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/mikro-orm",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "MikroORM instrumentation for SQLOrbit: query timing, failures and request attribution through MikroORM's public logger API.",
   "license": "MIT",
   "repository": {
@@ -31,7 +31,7 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2"
   },
   "peerDependencies": {
     "@mikro-orm/core": "^6.6.14 || ^7.0.14"

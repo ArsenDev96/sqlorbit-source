@@ -6,13 +6,14 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DESTINATION_PATH, DESTINATION_SCHEMA, destinationReferences, expectedMetadata, metadataProblems, parseDestination, publicationFiles,
-  releaseDestinationProblems, rewriteText,
+  DESTINATION_HISTORY_SCHEMA, DESTINATION_PATH, DESTINATION_SCHEMA, destinationReferences, expectedMetadata, linearHistory, metadataProblems, parseDestination,
+  publicationFiles, rawParents, releaseDestinationProblems, rewriteText, verifiedHistoryProblems,
 } from '../../scripts/release/public-repository.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -113,6 +114,89 @@ describe('destination validation', () => {
     ];
     for (const manifest of wrong) assert.equal(metadataProblems(d, [{ path: 'packages/core/package.json', manifest }]).length, 1, JSON.stringify(manifest));
     assert.deepEqual(metadataProblems(d, []), ['no package manifest']);
+  });
+});
+
+describe('the public history a release is made on (scripts/release/public-repository.json)', () => {
+  const [A, B] = ['a'.repeat(40), 'b'.repeat(40)];
+  const V = '0.1.0-alpha.2';
+  const verified = { release: V, status: 'VERIFIED', parent: A, ancestors: [A, B], verifiedOn: '2026-11-20' };
+  const withHistory = (over = {}, base = verified) => json({ ...valid({ schema: DESTINATION_HISTORY_SCHEMA }), history: { ...base, ...over } });
+  const pending = { release: V, status: 'PENDING', parent: null, ancestors: [], verifiedOn: null };
+
+  it('the committed record names a history for a release, PENDING without a commit or VERIFIED with one, and no other form', () => {
+    const { history } = parseDestination(readFileSync(join(repo, ...DESTINATION_PATH.split('/'))));
+    if (history === undefined) return;
+    assert.equal(verifiedHistoryProblems({ history }, history.release).length, history.status === 'VERIFIED' ? 0 : 1);
+  });
+
+  it('only a VERIFIED history for the very release counts', () => {
+    assert.deepEqual(verifiedHistoryProblems(parseDestination(withHistory()), V), []);
+    assert.match(verifiedHistoryProblems(parseDestination(withHistory({}, pending)), V).join(), /is PENDING: the tip of the public repository has not been read/);
+    assert.match(verifiedHistoryProblems(parseDestination(withHistory()), '0.1.0-alpha.3').join(), /recorded for 0\.1\.0-alpha\.2, not 0\.1\.0-alpha\.3/);
+    assert.match(verifiedHistoryProblems(parseDestination(json(valid())), V).join(), /records no public history/);
+  });
+
+  it('refuses a malformed history', () => {
+    for (const [bytes, pattern] of [
+      [json({ ...valid(), history: verified }), /must have exactly the fields schema, status, url, verifiedOn, note, in that order/],
+      [json(valid({ schema: DESTINATION_HISTORY_SCHEMA })), /note, history, in that order/],
+      [json({ ...valid({ schema: DESTINATION_HISTORY_SCHEMA }), history: null }), /history must be an object/],
+      [withHistory({ note: 'x' }), /history must have exactly the fields/],
+      [withHistory({ release: '0.1' }), /history\.release must be/],
+      [withHistory({ status: 'ASSUMED' }), /history\.status must be one of PENDING, VERIFIED/],
+      [withHistory({ parent: A.slice(0, 12) }), /history\.parent must be a full/],
+      [withHistory({ ancestors: [] }), /history\.ancestors must list full, distinct/],
+      [withHistory({ ancestors: [A, A] }), /history\.ancestors must list full, distinct/],
+      [withHistory({ ancestors: [B, A] }), /history\.ancestors must start with history\.parent/],
+      [withHistory({ verifiedOn: null }), /a VERIFIED history needs verifiedOn/],
+      [withHistory({ parent: A }, pending), /a PENDING history names no commit/],
+      [withHistory({ verifiedOn: '2026-11-20' }, pending), /a PENDING history names no commit/],
+    ]) assert.throws(() => parseDestination(bytes), pattern, bytes.toString());
+  });
+
+  it('the command records the tip and its ancestry from a full clone, and refuses another tip, another repository, a merge and a shallow clone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sqlorbit-history-'));
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: join(dir, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'F', GIT_AUTHOR_EMAIL: 'f@example.invalid', GIT_COMMITTER_NAME: 'F', GIT_COMMITTER_EMAIL: 'f@example.invalid' };
+    writeFileSync(join(dir, 'gitconfig'), '');
+    const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    try {
+      // The files the command reads, in a directory of their own, and a clone whose origin/main is what was fetched.
+      const target = join(dir, 'target');
+      mkdirSync(join(target, 'scripts', 'release'), { recursive: true });
+      mkdirSync(join(target, 'packages'));
+      writeFileSync(join(target, ...DESTINATION_PATH.split('/')), json(valid({ status: 'VERIFIED', verifiedOn: '2026-11-20' })));
+      const clone = join(dir, 'clone');
+      execFileSync('git', ['init', '-q', clone], { env });
+      git(clone, 'config', 'remote.origin.url', `${URL_}.git`);
+      const commits = ['one', 'two', 'three'].map((m) => { git(clone, 'commit', '-q', '--allow-empty', '-m', m); return git(clone, 'rev-parse', 'HEAD'); });
+      git(clone, 'update-ref', 'refs/remotes/origin/main', commits[2]);
+      const record = (tip, from = clone) => spawnSync(process.execPath, [SCRIPT, 'history', '--version', V, '--public', from, '--tip', tip, '--date', '2026-11-21', '--repo', target], { encoding: 'utf8', env });
+      const before = readFileSync(join(target, ...DESTINATION_PATH.split('/')), 'utf8');
+
+      const stale = record(commits[1]);
+      assert.equal(stale.status, 2);
+      assert.match(stale.stderr, /not the tip given/);
+      git(clone, 'config', 'remote.origin.url', 'https://github.com/fixture-owner/other');
+      assert.match(record(commits[2]).stderr, /the clone's origin is not/);
+      git(clone, 'config', 'remote.origin.url', URL_);
+      const shallow = join(dir, 'shallow');
+      execFileSync('git', ['clone', '-q', '--depth', '1', `file://${clone.split('\\').join('/')}`, shallow], { env });
+      git(shallow, 'config', 'remote.origin.url', URL_);
+      git(shallow, 'update-ref', 'refs/remotes/origin/main', commits[2]);
+      assert.match(record(commits[2], shallow).stderr, /a full clone is needed, not a shallow one/);
+      const merge = git(clone, 'commit-tree', 'HEAD^{tree}', '-p', commits[2], '-p', commits[0], '-m', 'merge');
+      assert.throws(() => linearHistory(clone, merge), /has 2 parents: the public history must be linear/);
+      assert.equal(readFileSync(join(target, ...DESTINATION_PATH.split('/')), 'utf8'), before, 'a refusal changes nothing');
+
+      const ok = record(commits[2]);
+      assert.equal(ok.status, 0, ok.stderr);
+      const { history } = parseDestination(readFileSync(join(target, ...DESTINATION_PATH.split('/'))));
+      assert.deepEqual(history, { release: V, status: 'VERIFIED', parent: commits[2], ancestors: [...commits].reverse(), verifiedOn: '2026-11-21' });
+      assert.deepEqual(rawParents(clone, commits[0]), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

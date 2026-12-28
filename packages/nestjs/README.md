@@ -9,16 +9,21 @@ example `@sqlorbit/typeorm`, on the same SQLOrbit instance.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/nestjs@0.1.0-alpha.1 @sqlorbit/typeorm@0.1.0-alpha.1
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/nestjs@0.1.0-alpha.2 @sqlorbit/typeorm@0.1.0-alpha.2
 ```
+
+> **On MariaDB or MySQL, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values from
+> the SQL it shows, but for connections recorded through an ORM package it is **not established** that this always works on these
+> servers. The security assessment for this version covers only `@sqlorbit/mysql2` used directly, in named configurations.
+> Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Details](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 `@sqlorbit/http` and `@sqlorbit/dashboard` are installed with it. Your application already has the
 NestJS peers.
@@ -26,12 +31,14 @@ NestJS peers.
 | Requirement | Version |
 |---|---|
 | Node.js | 22 or 24 (`^22.0.0 \|\| ^24.0.0`) |
-| `@nestjs/common`, `@nestjs/core`, `@nestjs/platform-express` (peers) | `^11.0.0`; tested 11.0.0 and 11.2.8 |
+| `@nestjs/common`, `@nestjs/core`, `@nestjs/platform-express` (peers) | `^10.4.17 \|\| ^11.0.0`; tested 10.4.17, 10.4.22, 11.0.0 and 11.2.8 |
 | `reflect-metadata` (peer) | `^0.1.13 \|\| ^0.2.2`; tested 0.1.13 and 0.2.2 |
 | `rxjs` (peer) | `^7.1.0`; tested 7.1.0 and 7.8.2 |
-| TypeScript | `@types/express` 5, as NestJS projects on the Express platform have |
+| TypeScript | `@types/express` 5 (type-checked with NestJS 10.4.17, 10.4.22 and 11.0.0) or 4 (type-checked with NestJS 10.4.17) |
 
-NestJS 10, NestJS 12 (ES modules only) and the Fastify platform are not supported.
+NestJS 10 runs on Express 4 and NestJS 11 on Express 5; both are supported. NestJS before 10.4.17
+(10.0.0's own type declarations do not type-check), NestJS 12 (ES modules only) and the Fastify
+platform are not supported.
 
 ## Example
 
@@ -98,12 +105,14 @@ accepted.
 
 ## Options
 
-`sqlOrbit` (or `options` to create one), `auth`, `allowedHosts`, `allowRemote` (default `false`: only
+`sqlOrbit` (or `options` to create one), `dashboard` (default `true`, `false` when the instance uses
+`profile: "production"`; with `false` the module registers no route and only opens a request scope for every
+request, M4), `auth` (required while the dashboard is served), `allowedHosts`, `allowRemote` (default `false`: only
 local connections), `path` (default `__sqlorbit`),
 `guards`, `decorators` and `imports`. Startup warnings go through Nest's logger. The SQLOrbit
 instance is injectable with the `SQLORBIT` token.
 
-`forRoot()` checks these when it runs, whether or not SQLOrbit is enabled: `path` must be a string,
+`forRoot()` checks these when it runs, whether or not SQLOrbit is enabled: `dashboard` must be a boolean, `path` must be a string,
 and `allowedHosts`, `guards`, `decorators` and `imports` must be arrays without holes whose entries
 are host names, guard classes or objects with `canActivate()`, decorator functions and modules.
 Anything else throws `SQLOrbitConfigError` at startup.
@@ -128,9 +137,10 @@ Anything else throws `SQLOrbitConfigError` at startup.
   [SECURITY.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#network-exposure-and-remote-access).
 - Outside `development` and `test`, SQLOrbit stays off unless `enabled: true` and
   `allowInProduction: true` are both set on the instance.
-- NestJS's own pinned dependencies (`multer`, `path-to-regexp`) have high-severity advisories in many
-  11.x releases; they belong to your application, not to SQLOrbit. NestJS 11.2.9 or later is
-  recommended: it pins the patched `multer` 2.5.0 (GHSA-q7qp-rjg7-q26m). Details: [SECURITY.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md).
+- NestJS's own pinned dependencies (`multer`, `path-to-regexp`, `body-parser`) have high-severity
+  advisories in many 11.x releases and in every 10.x release (no NestJS 10 release pins patched
+  `multer` or `body-parser`); they belong to your application, not to SQLOrbit. NestJS 11.2.9 or later
+  is recommended: it pins the patched `multer` 2.5.0 (GHSA-q7qp-rjg7-q26m). Details: [SECURITY.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md).
 
 ## Remote access
 

@@ -7,15 +7,14 @@ loader that reads it into memory.
 You normally do not install or use it directly: `@sqlorbit/http` and `@sqlorbit/nestjs` depend on it
 and serve it behind their authentication.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/dashboard@0.1.0-alpha.1
+npm install --save-exact @sqlorbit/dashboard@0.1.0-alpha.2
 ```
 
 | Requirement | Version |

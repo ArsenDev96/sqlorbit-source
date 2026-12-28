@@ -15,9 +15,9 @@
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/http": "0.1.0-alpha.1",
-    "@sqlorbit/prisma": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/http": "0.1.0-alpha.2",
+    "@sqlorbit/prisma": "0.1.0-alpha.2"
   },
   "devDependencies": {
     "prisma": "^7.10.1"

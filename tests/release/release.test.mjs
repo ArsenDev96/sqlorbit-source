@@ -3,16 +3,16 @@
  * restarts, retries, immutable versions, dist-tags and registry errors. Nothing here can publish to
  * npm: the registry is the mock, and the packages are fixtures under `@sqlorbit-fixture`.
  */
-import { after, before, describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ReleaseError, ciSucceeded, contentDigest, describe as describePackages, gateStatus, httpRegistry, loadWorkspace, lockstepProblems,
-  publishOrder, readTarball, releaseProblems, runRelease, tarballManifest,
+  CI_CONDITIONAL_STEPS, CI_JOBS, ReleaseError, ciProblems, contentDigest, describe as describePackages, gitRepository, httpRegistry, loadWorkspace, lockstepProblems,
+  publishOrder, readTarball, releaseProblems, releaseTag, runRelease, tarballManifest,
 } from '../../scripts/release/lib.mjs';
 import { npmCli } from '../../scripts/release/release.mjs';
 import { fetchPublisher, fixtureRelease, makeTarball, startMockRegistry } from './helpers.mjs';
@@ -68,54 +68,121 @@ describe('publish order', () => {
     assert.deepEqual(lockstepProblems(ranged, VERSION), [`b depends on a@^${VERSION}, not exactly ${VERSION}`]);
   });
 
-  it('allows only X.Y.Z-alpha.N under the alpha tag', () => {
+  it('the version decides the dist-tag: alpha, beta, or latest for a stable version, and nothing else', () => {
     assert.deepEqual(releaseProblems({ version: VERSION, tag: 'alpha' }), []);
     assert.equal(releaseProblems({ version: VERSION, tag: 'latest' }).length, 1);
     assert.equal(releaseProblems({ version: '0.1.0', tag: 'alpha' }).length, 1);
     assert.equal(releaseProblems({ version: '0.1.0-beta.1', tag: 'alpha' }).length, 1);
+    assert.equal(releaseProblems({ version: '0.1.0-beta.1', tag: 'latest' }).length, 1);
+    assert.deepEqual(releaseProblems({ version: '0.1.0-beta.1', tag: 'beta' }), []);
+    assert.deepEqual(releaseProblems({ version: '1.2.3', tag: 'latest' }), []);
+    for (const version of ['0.1.0-rc.1', '0.1.0-alpha', '0.1', 'v0.1.0', '0.1.0-alpha.01', '0.1.0-alpha.1+x', '', undefined]) {
+      assert.equal(releaseTag(version), null, String(version));
+      assert.equal(releaseProblems({ version, tag: undefined }).length, 1, String(version));
+    }
   });
 });
 
-describe('release gates', () => {
-  it('passes only a complete table with every gate met', () => {
-    const row = (g, status) => `| ${g} | **Item** | criterion | ${status} |`;
-    const met = Array.from({ length: 13 }, (_, i) => row(`G${i + 1}`, '**Resolved** (date)'));
-    assert.deepEqual(gateStatus(met.join('\n')).filter((g) => g.state !== 'met' && g.state !== 'ci'), []);
-    assert.deepEqual(gateStatus(met.filter((l) => !l.includes('| G7 |')).join('\n')).filter((g) => g.state === 'missing').map((g) => g.gate), ['G7']);
-    assert.deepEqual(gateStatus(met.map((l) => (l.includes('| G5 |') ? row('G5', '**Open**') : l)).join('\n')).filter((g) => g.state === 'open').map((g) => g.gate), ['G5']);
+describe('CI status', () => {
+  // Local fixtures in the form of GitHub's answers. No test here asks GitHub.
+  const sha = 'a'.repeat(40);
+  const branch = 'candidate/0.1.0-alpha.2';
+  const step = (name, conclusion = 'success') => ({ name, status: 'completed', conclusion });
+  const jobsOf = () => Object.entries(CI_JOBS).map(([name, required], i) => ({
+    id: 100 + i, run_id: 7, head_sha: sha, name, status: 'completed', conclusion: 'success',
+    steps: [step('Set up job'), ...required.map((s) => step(s)), ...Object.keys(CI_CONDITIONAL_STEPS).filter((s) => name.startsWith('Compat') && !required.includes(s)).map((s) => step(s, 'skipped')), step('Post Run actions/checkout'), step('Complete job')],
+  }));
+  const run = (over = {}) => ({ id: 7, run_number: 70, head_sha: sha, head_branch: branch, event: 'push', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', repository: { full_name: 'o/r' }, head_repository: { full_name: 'o/r' }, ...over });
+  const page = (key, items) => ({ total_count: items.length, [key]: items });
+  const check = ({ runs = [run()], jobs = jobsOf(), runBody = page('workflow_runs', runs), jobBody = page('jobs', jobs), status = [200, 200], asked = [] } = {}) => ciProblems({
+    repository: 'o/r', sha, branch, token: 't',
+    fetch: async (url) => {
+      asked.push(url);
+      const [code, body] = /\/jobs\?/.test(url) ? [status[1], jobBody] : [status[0], runBody];
+      return { ok: code === 200, status: code, json: async () => body };
+    },
+  });
+  const job = (jobs, name) => jobs.find((j) => j.name === name);
+  const refused = async (over, pattern) => {
+    const problems = await check(over);
+    assert.ok(problems.length && problems.every((p) => pattern.test(p)), `${pattern}\n${problems.join('\n') || 'nothing was refused'}`);
+  };
+
+  it('passes when the push of exactly this commit ran every required job, and the TypeORM step is skipped only where it belongs', async () => {
+    const asked = [];
+    assert.deepEqual(await check({ asked }), []);
+    assert.deepEqual(asked, [
+      `https://api.github.com/repos/o/r/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=candidate%2F0.1.0-alpha.2&per_page=100`,
+      'https://api.github.com/repos/o/r/actions/runs/7/jobs?filter=latest&per_page=100',
+    ]);
+    assert.ok(jobsOf().some((j) => j.steps.some((s) => s.conclusion === 'skipped')), 'the fixture has the conditional step');
+    const [step_, [where]] = Object.entries(CI_CONDITIONAL_STEPS)[0];
+    const jobs = jobsOf();
+    job(jobs, where).steps.find((s) => s.name === step_).conclusion = 'skipped';
+    await refused({ jobs }, /Node 22\.0\.0": step "TypeORM 0\.3\.31" skipped/);
   });
 
-  it('a gate listed twice is open, whichever row comes last: a second row cannot override the first', () => {
-    const row = (g, status) => `| ${g} | **Item** | criterion | ${status} |`;
-    const met = Array.from({ length: 13 }, (_, i) => row(`G${i + 1}`, '**Resolved** (date)'));
-    for (const extra of [row('G1', '**Open**'), row('G1', '**Closed** (again)')]) {
-      for (const rows of [[...met, extra], [extra, ...met]]) {
-        const g1 = gateStatus(rows.join('\n'))[0];
-        assert.deepEqual([g1.state, g1.status], ['open', 'listed 2 times; exactly one row is allowed']);
+  it('refuses a run of another commit, event, branch, workflow or repository', async () => {
+    for (const over of [
+      { head_sha: 'b'.repeat(40) }, { event: 'workflow_dispatch' }, { event: 'pull_request' }, { head_branch: 'main' }, { head_branch: 'candidate/0.1.0-alpha.3' },
+      { path: '.github/workflows/other.yml' }, { repository: { full_name: 'x/r' } }, { head_repository: { full_name: 'fork/r' } }, { head_repository: null },
+    ]) await refused({ runs: [run(over)] }, /^no CI run of ci\.yml for the push of a{40} to candidate/);
+    await refused({ runs: [] }, /^no CI run/);
+  });
+
+  it('refuses a run that failed, was cancelled, was skipped or has not ended, also after an earlier success', async () => {
+    for (const conclusion of ['failure', 'cancelled', 'skipped', 'timed_out', 'neutral', 'action_required']) {
+      await refused({ runs: [run({ conclusion })] }, /^the latest CI run 7 /);
+      await refused({ runs: [run({ id: 6, run_number: 60 }), run({ conclusion })] }, /^the latest CI run 7 /);
+    }
+    await refused({ runs: [run({ status: 'in_progress', conclusion: null })] }, /is in_progress, without a conclusion/);
+    assert.deepEqual(await check({ runs: [run({ id: 6, run_number: 60, conclusion: 'failure' }), run()] }), [], 'a later full success counts');
+  });
+
+  it('refuses a successful run in which any required job is missing, skipped, cancelled or failed', async () => {
+    for (const name of Object.keys(CI_JOBS)) {
+      await refused({ jobs: jobsOf().filter((j) => j.name !== name) }, /: missing$/);
+      for (const conclusion of ['skipped', 'cancelled', 'failure', 'neutral', null]) {
+        const jobs = jobsOf();
+        Object.assign(job(jobs, name), { conclusion, steps: [] });
+        await refused({ jobs }, /: (?:skipped|cancelled|failure|neutral|completed)$/);
       }
     }
-    assert.equal(gateStatus([...met, row('G13', 'x')].join('\n'))[12].state, 'open', 'G13 too');
-  });
-
-  it('the transition from open to met: each gate legitimately closed in turn leaves the table well formed', () => {
-    const row = (g, status) => `| ${g} | **Item** | criterion | ${status} |`;
-    const open = Array.from({ length: 13 }, (_, i) => row(`G${i + 1}`, '**Open.**'));
-    for (let k = 0; k <= 12; k++) {
-      const rows = open.map((l, i) => (i < k ? row(`G${i + 1}`, '**Closed** (synthetic)') : l));
-      const gates = gateStatus(rows.join('\n'));
-      assert.equal(gates.filter((g) => g.state === 'met').length, k);
-      assert.equal(gates.filter((g) => g.state === 'open').length, 12 - k);
-      assert.equal(gates.filter((g) => g.state === 'missing').length, 0);
+    await refused({ jobs: [] }, /: missing$/);
+    await refused({ jobs: [...jobsOf(), jobsOf()[0]] }, /found more than once/);
+    for (const over of [{ head_sha: 'b'.repeat(40) }, { run_id: 8 }]) {
+      const jobs = jobsOf();
+      Object.assign(jobs[0], over);
+      await refused({ jobs }, /belongs to another run or commit/);
     }
   });
 
-  it('G13 needs a successful CI run for exactly the commit', async () => {
-    const sha = 'a'.repeat(40);
-    const api = (status, runs) => async () => ({ ok: status === 200, status, json: async () => ({ workflow_runs: runs }) });
-    assert.equal(await ciSucceeded({ repository: 'o/r', sha, token: 't', fetch: api(200, [{ head_sha: sha, conclusion: 'success' }]) }), true);
-    assert.equal(await ciSucceeded({ repository: 'o/r', sha, token: 't', fetch: api(200, [{ head_sha: 'b'.repeat(40), conclusion: 'success' }]) }), false);
-    assert.equal(await ciSucceeded({ repository: 'o/r', sha, token: 't', fetch: api(200, []) }), false);
-    await assert.rejects(ciSucceeded({ repository: 'o/r', sha, token: 't', fetch: api(403, []) }), (e) => e.code === 'ci-status');
+  it('refuses a successful job in which any required step, the dependency and privacy gates included, is missing or did not succeed', async () => {
+    for (const [name, required] of Object.entries(CI_JOBS)) {
+      assert.ok(required.length, name);
+      for (const s of required) {
+        const without = jobsOf();
+        job(without, name).steps = job(without, name).steps.filter((x) => x.name !== s);
+        await refused({ jobs: without }, /step ".*" missing$/);
+        for (const conclusion of ['skipped', 'cancelled', 'failure', null]) {
+          const jobs = jobsOf();
+          job(jobs, name).steps.find((x) => x.name === s).conclusion = conclusion;
+          await refused({ jobs }, /step ".*" (?:skipped|cancelled|failure|without a conclusion)$/);
+        }
+      }
+    }
+    for (const s of ['Dependency security gate', 'Pinned privacy scanners (by digest)']) for (const n of ['22', '24']) assert.ok(CI_JOBS[`Linux · Node ${n}`].includes(s));
+    const jobs = jobsOf();
+    jobs[0].steps.push(step('A step nobody declared', 'skipped'));
+    await refused({ jobs }, /step "A step nobody declared" skipped/);
+    delete jobs[1].steps;
+    assert.ok((await check({ jobs })).length > 1);
+  });
+
+  it('refuses an answer that is an error, incomplete or no list', async () => {
+    for (const over of [{ status: [403, 200] }, { status: [200, 500] }, { runBody: {} }, { jobBody: { total_count: 0 } }, { jobBody: { jobs: jobsOf() } }, { jobBody: { total_count: 101, jobs: jobsOf() } }]) {
+      await assert.rejects(check(over), (e) => e.code === 'ci-status');
+    }
   });
 });
 
@@ -381,8 +448,72 @@ describe('a release against the mock registry', () => {
   });
 });
 
-before(() => {
-  // The real packages stay private until the release commit, which makes all 13 public together with the EBSA-001
-  // approval manifest; a partial or unapproved change fails here (tests/support/release-state.mjs).
-  assert.deepEqual(releaseState(repo).problems, []);
+// A test of its own, not a file-level before(): as a hook, its failure cancelled every test of this file (E3-05, R2-05).
+describe('the real workspace', () => {
+  it('is in a consistent release state', () => {
+    // The real packages are in lockstep, all public or all private; a partial change fails here (tests/support/release-state.mjs).
+    assert.deepEqual(releaseState(repo).problems, []);
+  });
+});
+
+describe('gitRepository(): files read in one step are the files Git gives one by one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sqlorbit-git-reader-'));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const one = (sha, path) => {
+    const r = spawnSync('git', ['-C', dir, 'cat-file', 'blob', `${sha}:${path}`], { maxBuffer: 1024 * 1024 * 32 });
+    return r.status === 0 ? r.stdout : null;
+  };
+  const write = (path, content) => {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  };
+
+  it('the same bytes, and null for the same names, in every commit; a changed file is never answered from an earlier commit', () => {
+    git('init', '-q');
+    for (const [path, content] of [['a/b/x.txt', 'hi'], ['empty', ''], ['bin', Buffer.from([0, 10, 13, 255, 10])], ['same', 'hi'], ['sp ace é.txt', 'u'], ['..odd', 'o'], ['.env.example', 'e']]) write(path, content);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'one');
+    const first = git('rev-parse', 'HEAD');
+    write('same', 'changed');
+    git('commit', '-q', '-a', '-m', 'two');
+    const second = git('rev-parse', 'HEAD');
+    const g = gitRepository(dir);
+    const paths = ['a/b/x.txt', 'empty', 'bin', 'same', 'sp ace é.txt', '..odd', '.env.example', 'a', 'a/', '', './same', 'a//b/x.txt', 'a/./b/x.txt', 'a/../same', '../same', '/same', 'SAME', 'missing', 'same/x', '.', '..'];
+    for (const sha of [first, second, first.slice(0, 10), 'HEAD', '0'.repeat(40)]) {
+      for (const path of paths) assert.deepEqual(g.blob(sha, path), one(sha, path), `${sha}:${path}`);
+    }
+    assert.equal(g.blob(first, 'same').toString(), 'hi');
+    assert.equal(g.blob(second, 'same').toString(), 'changed');
+  });
+
+  it('a caller cannot change what the next caller reads', () => {
+    const head = git('rev-parse', 'HEAD');
+    const g = gitRepository(dir);
+    g.blob(head, 'same').fill(0);
+    assert.equal(g.blob(head, 'same').toString(), 'changed');
+  });
+
+  it('a commit larger than the limit is read file by file, with the same answers', () => {
+    write('large', Buffer.alloc(9 * 1024 * 1024, 'x'));
+    git('add', '-A');
+    git('commit', '-q', '-m', 'large');
+    const head = git('rev-parse', 'HEAD');
+    const g = gitRepository(dir);
+    assert.equal(g.blob(head, 'large').length, 9 * 1024 * 1024);
+    assert.equal(g.blob(head, 'same').toString(), 'changed');
+    assert.equal(g.blob(head, 'missing'), null);
+  });
+
+  it('ancestors are told apart, and a moved branch is followed', () => {
+    const g = gitRepository(dir);
+    const [head, parent] = [git('rev-parse', 'HEAD'), git('rev-parse', 'HEAD~1')];
+    assert.equal(g.isAncestor(head, parent), false);
+    assert.equal(g.isAncestor(parent, head), true);
+    const branch = git('symbolic-ref', '--short', 'HEAD');
+    assert.equal(g.lastChange(branch, 'same'), parent);
+    write('same', 'again');
+    git('commit', '-q', '-a', '-m', 'three');
+    assert.equal(g.lastChange(branch, 'same'), git('rev-parse', 'HEAD'));
+  });
 });

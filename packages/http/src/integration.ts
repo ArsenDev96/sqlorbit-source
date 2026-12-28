@@ -34,9 +34,20 @@ export interface SQLOrbitHttpLogger {
 
 export interface SQLOrbitHttpOptions {
   /**
-   * Dashboard authentication. Required while SQLOrbit is enabled: `token` (a
+   * Serve the dashboard (M4, PRD-05). `false`: request tracking only. No dashboard handler, files, authentication,
+   * sessions or limiters are created, `auth` is not required, nothing below `path` is served or reserved (such requests
+   * are the application's and are tracked like any other) and {@link SQLOrbitHttp.listen} starts no server. Read the
+   * diagnostics with `sqlOrbit.snapshot()` and `sqlOrbit.resources()`.
+   *
+   * Default: true, but false when the SQLOrbit instance uses `profile: "production"`: there the dashboard needs an
+   * explicit `dashboard: true`, and then every protection below applies unchanged and it shows the same restricted data
+   * as the programmatic API (SECURITY.md).
+   */
+  dashboard?: boolean;
+  /**
+   * Dashboard authentication. Required while SQLOrbit is enabled and the dashboard is served: `token` (a
    * random secret from your environment) and/or `authorize` (your own check,
-   * called with the Node.js request). There is no default password.
+   * called with the Node.js request). There is no default password. Not used with `dashboard: false`.
    */
   auth?: DashboardAuthOptions;
   /**
@@ -115,6 +126,8 @@ type Next = (err?: unknown) => void;
 export interface SQLOrbitHttp {
   /** False when the SQLOrbit instance is disabled or closed: then nothing is served or tracked. */
   readonly enabled: boolean;
+  /** True when the dashboard is served: SQLOrbit is enabled and not closed, and `dashboard` is not false (M4). */
+  readonly dashboard: boolean;
   /** Mount path, e.g. "/__sqlorbit". */
   readonly path: string;
   /**
@@ -123,11 +136,11 @@ export interface SQLOrbitHttp {
    * Register it before your routes.
    */
   middleware(): (req: IncomingMessage, res: ServerResponse, next: Next) => void;
-  /** True when the request addresses the dashboard (and SQLOrbit is enabled). */
+  /** True when the request addresses the dashboard (and the dashboard is served). */
   isDashboardRequest(req: IncomingMessage): boolean;
   /**
    * Serves a dashboard request. Resolves `true` when it responded, `false`
-   * when the request is not for the dashboard (or SQLOrbit is disabled), in
+   * when the request is not for the dashboard (or the dashboard is not served), in
    * which case nothing was written. Never rejects.
    */
   handleDashboard(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
@@ -146,7 +159,7 @@ export interface SQLOrbitHttp {
   setRoute(req: IncomingMessage, template: string): void;
   /**
    * Starts a separate, dashboard-only HTTP server, by default on 127.0.0.1 and
-   * an ephemeral port. Resolves `undefined` when SQLOrbit is disabled.
+   * an ephemeral port. Resolves `undefined` when SQLOrbit is disabled or the dashboard is not served (`dashboard: false`).
    */
   listen(options?: ListenOptions): Promise<DashboardServer | undefined>;
   /** Closes servers started by {@link listen}. Also called by `sqlOrbit.close()`. */
@@ -215,6 +228,8 @@ function validateHttpOptions(options: Partial<SQLOrbitHttpOptions>): void {
   if (assets !== undefined && (assets === null || typeof assets !== 'object' || typeof (assets as { get?: unknown }).get !== 'function')) {
     throw new SQLOrbitConfigError('assets must be an object with a get(name) function');
   }
+  const dashboard: unknown = options.dashboard;
+  if (dashboard !== undefined && typeof dashboard !== 'boolean') throw new SQLOrbitConfigError(`dashboard must be true or false (got ${dashboard === null ? 'null' : `a ${typeof dashboard}`})`);
 }
 
 /**
@@ -224,7 +239,7 @@ function validateHttpOptions(options: Partial<SQLOrbitHttpOptions>): void {
  * frameworks built on Node's HTTP server.
  *
  * Creating it validates the configuration (missing or weak authentication
- * throws while SQLOrbit is enabled) but starts nothing.
+ * throws while SQLOrbit is enabled and the dashboard is served) but starts nothing.
  */
 export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOptions = {}): SQLOrbitHttp {
   // Own properties only (SA-05): a polluted Object.prototype supplies no auth, host list or callback.
@@ -240,8 +255,11 @@ export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOpti
   let hostWarned = false;
   let remoteWarned = false;
   let protoWarned = false;
+  // M4 (PRD-05): the dashboard is off by default under the production profile, and off whenever `dashboard: false`.
+  const serveDashboard = options.dashboard ?? lens.options.profile !== 'production';
   // Fail closed at startup: the handler throws on missing or weak authentication, or invalid allowedHosts.
-  const handler = lens.enabled
+  // Without the dashboard, none of its state (handler, files, sessions, limiters) is created at all.
+  const handler = lens.enabled && serveDashboard
     ? new DashboardHandler(lens, {
         auth,
         assets: options.assets ?? loadDashboardAssets(),
@@ -263,11 +281,19 @@ export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOpti
     : undefined;
   if (handler) {
     logger.warn(
-      `SQLOrbit is enabled. Dashboard at ${mount}/ (protected). It holds normalized SQL of this process in memory; ` +
-        'do not enable it in production unless you have reviewed SECURITY.md.',
+      lens.options.capture === 'restricted'
+        ? `SQLOrbit is enabled. Dashboard at ${mount}/ (protected; profile "${lens.options.profile}", capture "restricted": no SQL text or request paths are retained). ` +
+            'Review SECURITY.md before exposing it.'
+        : `SQLOrbit is enabled. Dashboard at ${mount}/ (protected). It holds normalized SQL of this process in memory; ` +
+            'do not enable it in production unless you have reviewed SECURITY.md.',
     );
+  } else if (lens.enabled) {
+    logger.info?.('SQLOrbit is enabled without a dashboard (dashboard: false or profile "production"): requests are tracked; read diagnostics with sqlOrbit.snapshot() and sqlOrbit.resources().');
   }
 
+  /** Request tracking: whenever SQLOrbit is enabled, with or without the dashboard (M4, PRD-05). */
+  const tracking = () => lens.enabled;
+  /** The dashboard is served. */
   const active = () => handler !== undefined && lens.enabled;
   const pathOf = (req: IncomingMessage) => requestPathname((req as { originalUrl?: string }).originalUrl ?? req.url);
 
@@ -334,7 +360,8 @@ export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOpti
   }
 
   function trackRequest<T>(req: IncomingMessage, res: ServerResponse, fn: () => T): T {
-    if (!active() || isUnderMount(pathOf(req), mount)) return fn();
+    // The dashboard's own traffic is not recorded; without a dashboard nothing below the mount path is the dashboard's.
+    if (!tracking() || (handler !== undefined && isUnderMount(pathOf(req), mount))) return fn();
     const existing = contexts.get(req);
     if (existing) return lens.context.run(existing, fn);
     let ctx: RequestContext;
@@ -379,7 +406,7 @@ export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOpti
       throw new SQLOrbitConfigError('listen(): allowRemote is an option of createSQLOrbitHttp(), not of listen(); it applies to the mounted dashboard and every server alike');
     }
     if (!active()) {
-      logger.info?.('SQLOrbit is disabled; the dashboard server is not started.');
+      logger.info?.(lens.enabled && !handler ? 'The dashboard is not served (dashboard: false); no dashboard server is started.' : 'SQLOrbit is disabled; the dashboard server is not started.');
       return undefined;
     }
     const host = listenOptions.host ?? '127.0.0.1';
@@ -434,6 +461,9 @@ export function createSQLOrbitHttp(lens: SQLOrbit, httpOptions: SQLOrbitHttpOpti
 
   return {
     get enabled() {
+      return tracking();
+    },
+    get dashboard() {
       return active();
     },
     path: mount,

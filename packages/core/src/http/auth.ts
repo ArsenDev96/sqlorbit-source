@@ -155,13 +155,32 @@ interface FailureWindow {
   resetAt: number;
 }
 
+/** A window in its table's expiry list. */
+interface FailureEntry extends FailureWindow {
+  readonly key: string;
+  prev: FailureEntry | undefined;
+  next: FailureEntry | undefined;
+}
+
 /**
  * Fixed-window failure counts per key, at most `maxEntries`. An entry stays until its window ends:
  * entries are never evicted early, so filling the table cannot unlock a key or refresh its budget.
- * All windows have the same length, so insertion order is expiry order.
+ *
+ * Every operation does a fixed number of steps, however many entries the table holds or have expired
+ * (SA-02): no method loops. The map finds an entry by key and is never iterated (V8 steps over the
+ * slots of deleted entries, so even reading its first key can cost more than one step). Expiry order
+ * is a linked list instead: all windows have the same length, so entries are appended in expiry order.
+ * What is not bounded this way is the engine's own work: a map that grows or shrinks is now and then
+ * resized inside one call, at a cost bounded by the table size.
+ *
+ * Invariants: the list holds exactly the map's entries; `head` is the oldest and `tail` the newest,
+ * both undefined when the table is empty; `latestReset` is at least every entry's `resetAt`.
  */
 class FailureTable {
-  private readonly entries = new Map<string, FailureWindow>();
+  private entries = new Map<string, FailureEntry>();
+  private head: FailureEntry | undefined;
+  private tail: FailureEntry | undefined;
+  private latestReset = -Infinity;
 
   constructor(
     private readonly maxEntries: number,
@@ -172,7 +191,7 @@ class FailureTable {
   get(key: string, now: number): FailureWindow | undefined {
     const entry = this.entries.get(key);
     if (entry && entry.resetAt > now) return entry;
-    if (entry) this.entries.delete(key);
+    if (entry) this.remove(entry);
     return undefined;
   }
 
@@ -185,20 +204,41 @@ class FailureTable {
   }
 
   open(key: string, now: number): void {
-    this.entries.delete(key); // appended, never updated in place, to keep window order
-    this.entries.set(key, { count: 1, resetAt: now + this.windowMs });
+    this.delete(key); // appended, never updated in place, to keep window order
+    const entry: FailureEntry = { key, count: 1, resetAt: now + this.windowMs, prev: this.tail, next: undefined };
+    if (this.tail) this.tail.next = entry;
+    else this.head = entry;
+    this.tail = entry;
+    this.entries.set(key, entry);
+    // The maximum, not the newest: after the clock was set back, the newest window is not the last to end.
+    this.latestReset = Math.max(this.latestReset, entry.resetAt);
   }
 
   delete(key: string): void {
-    this.entries.delete(key);
+    const entry = this.entries.get(key);
+    if (entry) this.remove(entry);
   }
 
-  /** Drops expired entries from the front; windows end in insertion order. */
+  /**
+   * Drops the oldest entry if it has expired, or the whole table at once if every window has ended.
+   * One entry per call is enough: after it the table is below `maxEntries`, so while the clock runs
+   * forward the table is `full` only when every entry is live, and a call opens at most one entry.
+   */
   reclaim(now: number): void {
-    for (const [key, entry] of this.entries) {
-      if (entry.resetAt > now) return;
-      this.entries.delete(key);
-    }
+    if (!this.head) return;
+    if (this.latestReset <= now) {
+      this.entries = new Map();
+      this.head = this.tail = undefined;
+      this.latestReset = -Infinity;
+    } else if (this.head.resetAt <= now) this.remove(this.head);
+  }
+
+  private remove(entry: FailureEntry): void {
+    this.entries.delete(entry.key);
+    if (entry.prev) entry.prev.next = entry.next;
+    else this.head = entry.next;
+    if (entry.next) entry.next.prev = entry.prev;
+    else this.tail = entry.prev;
   }
 }
 
@@ -222,7 +262,8 @@ export function networkKey(key: string): string {
  *     up only their own networks' budgets: a client in any other network can still log in.
  *  3. While both tables are full, the remaining addresses share one window: a lockout of every new
  *     client then needs addresses in more than `maxNetworks` distinct networks.
- * No entry is evicted early (filling a table never unlocks anyone) and expired ones are reclaimed.
+ * No entry is evicted early (filling a table never unlocks anyone). Expired ones are reclaimed by later
+ * attempts, at most one per table and call unless all have expired; there is no timer.
  * Memory is `maxEntries + maxNetworks + 1` windows; the guesses one window allows are at most
  * `(maxEntries + maxNetworks + 1) × maxFailures`.
  */
@@ -268,20 +309,20 @@ export class LoginRateLimiter {
     return entry ? Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) : 1;
   }
 
-  /** Addresses with an entry of their own. */
+  /** Addresses with an entry of their own, expired ones not reclaimed yet included. */
   get size(): number {
     return this.addresses.size;
   }
 
-  /** Networks with an entry (level 2). */
+  /** Networks with an entry (level 2), expired ones not reclaimed yet included. */
   get networkSize(): number {
     return this.networks.size;
   }
 
   /**
    * The window `address` counts against: its own entry; else, while the address table is full,
-   * its network's entry; else, while the network table is full too, the shared window. Expired
-   * entries are reclaimed first.
+   * its network's entry; else, while the network table is full too, the shared window. At
+   * most one expired entry of each table is reclaimed first (all of them, when all have expired).
    */
   private windowOf(address: string, now: number): FailureWindow | undefined {
     this.addresses.reclaim(now);

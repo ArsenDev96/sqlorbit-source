@@ -112,7 +112,7 @@ describe('X-2: PostgreSQL, U&"…" as an SQL/XML name', () => {
       ['SELECT a.name, U&"b" FROM t AS a', 'SELECT a.name, U & "b" FROM t AS a'],
       [`SELECT U&'lit' FROM t`, 'SELECT U & ? FROM t'],
       // NAME holds the XML name only as the first argument: later, "name" is a column, and what follows it is not a name to redact.
-      ['SELECT xmlelement(name a, name IS NULL) FROM t', 'SELECT xmlelement(name ?, name IS NULL) FROM t'],
+      ['SELECT xmlelement(name a, name IS NULL) FROM t', 'SELECT xmlelement(name ?, name IS ?) FROM t'],
       ['SELECT xmlpi(name a, name || b) FROM t', 'SELECT xmlpi(name ?, name || b) FROM t'],
     ] as Array<[string, string]>) {
       it(sql, () => {

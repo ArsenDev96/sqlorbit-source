@@ -9,25 +9,31 @@ repeated and failed queries and possible N+1 patterns. It subscribes to mysql2's
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/mysql2@0.1.0-alpha.1 mysql2
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/mysql2@0.1.0-alpha.2 mysql2
 ```
+
+> **Outside the assessed scope, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values
+> from the SQL it shows, but whether this works is assessed only for `utf8mb4` connections to MariaDB 10.11.19 and 11.4.13 and
+> MySQL 8.0.46 and 8.4.13, in named SQL modes, with mysql2 3.27.0 and this package used directly. Anywhere else it is
+> **not established**. Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Exact scope](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 | Requirement | Version |
 |---|---|
 | Node.js | 22 or 24 (`^22.0.0 \|\| ^24.0.0`) |
-| `mysql2` (optional peer: install it yourself) | `^3.22.0`; tested 3.22.0 and 3.24.6 |
+| `mysql2` (optional peer: install it yourself) | `^3.25.0`; tested locally with 3.27.0. The CI compatibility test of 3.25.0 was pending on 2026-12-24; no version is released unless it passes |
 | Database | tested with MariaDB 11.4; the encoding rules also on MariaDB 10.11 and MySQL 8.0 and 8.4 |
 
-mysql2 3.20.0–3.21.x also work but are not supported: they have a high-severity advisory
-(GHSA-3f6p-5ww8-9rcr). Versions before 3.20.0 publish no tracing events and are refused.
+mysql2 3.20.0–3.24.6 also work but are not supported: they have a high-severity advisory
+(GHSA-f763-mv98-7rv9, SQL injection on servers with the `NO_BACKSLASH_ESCAPES` SQL mode; before 3.22.0 also
+GHSA-3f6p-5ww8-9rcr). Versions before 3.20.0 publish no tracing events and are refused.
 
 ## Example
 
@@ -90,8 +96,8 @@ More: [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/L
   error messages are never stored.
 - The dashboard requires a token or your own `authorize`, and answers only to loopback host names
   unless you list others in `allowedHosts`.
-- mysql2 3.22.0–3.23.0 have a moderate advisory (GHSA-rgwj-5xj2-c3m3, compressed protocol); it is in
-  your application's dependencies, not SQLOrbit's. Details:
+- mysql2 is in your application's dependencies, not SQLOrbit's: npm does not enforce peer ranges strictly, so
+  check that you do not run 3.24.6 or older. Details:
   [SECURITY.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md).
 
 ## Documentation

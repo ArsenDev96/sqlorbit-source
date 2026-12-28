@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/dashboard",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Prebuilt static SQLOrbit dashboard (vanilla TypeScript, no runtime dependencies) and a loader for serving it.",
   "license": "MIT",
   "repository": {

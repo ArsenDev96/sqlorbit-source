@@ -25,8 +25,14 @@ export function normalizeMountPath(path: string): string {
  */
 export function requestPathname(url: string | undefined): string {
   const u = url ?? '/';
-  const q = u.search(/[?#]/);
-  return (q === -1 ? u : u.slice(0, q)).replace(/^[/\\]+/, '/');
+  // indexOf and a character loop, not a RegExp: V8 keeps the subject of the last successful match (RegExp.input) reachable until the next
+  // match anywhere in the process, and here that subject would be the raw URL with its query string (PRD-07).
+  const q = u.indexOf('?');
+  const h = u.indexOf('#');
+  const end = q === -1 ? (h === -1 ? u.length : h) : h === -1 ? q : Math.min(q, h);
+  let start = 0;
+  while (start < end && (u.charCodeAt(start) === 0x2f || u.charCodeAt(start) === 0x5c)) start++; // "/" and "\"
+  return start === 0 ? u.slice(0, end) : `/${u.slice(start, end)}`;
 }
 
 /** True when `pathname` is the mount path itself or below it. */

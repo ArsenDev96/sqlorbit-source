@@ -2,8 +2,8 @@
  * The privacy gate of the public snapshot (scripts/release/privacy.mjs): positive and negative controls on synthetic
  * snapshots. Every case runs against a disposable Git repository in the system temporary directory, with Git isolated
  * from the user's configuration. The secret scanners are stand-ins that return raw output in each scanner's own
- * format (helpers.mjs), judged by the real gate; the scanner images themselves are exercised by the private
- * planted-leak test, not here. Every value the gate must find is built at run time, so this file adds no finding of
+ * format (helpers.mjs), judged by the real gate; the pinned scanner images themselves, a planted synthetic leak
+ * included, are exercised by privacy-scanners-real.test.mjs, not here. Every value the gate must find is built at run time, so this file adds no finding of
  * its own when the gate scans the real snapshot, and no assertion message prints a value.
  */
 import { after, describe, it } from 'node:test';

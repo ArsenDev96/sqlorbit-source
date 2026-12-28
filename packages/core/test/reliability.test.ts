@@ -2,8 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { DashboardHandler, SNAPSHOT_LIMITS, hashParameters, type DashboardRequest } from '@sqlorbit/core';
-import { pagingOf, withoutPaging } from '../src/analysis/paging';
-import { makeLens, record, request } from './helpers';
+import { pagingOf } from '../src/analysis/paging';
+import { makeLens, record, request, withoutPaging } from './helpers';
 
 const TOKEN = randomBytes(32).toString('base64url');
 const assets = { get: () => undefined };

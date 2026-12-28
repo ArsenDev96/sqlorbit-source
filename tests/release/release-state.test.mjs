@@ -1,9 +1,11 @@
 /**
- * tests/support/release-state.mjs: the two legitimate states of the release-commit edits (preparation and release,
- * marked by the approval manifest in the private release commit or by the release binding in the public snapshot)
- * pass, every partial or inconsistent state fails. Synthetic manifests in the system temporary directory; nothing is
- * published, and the presence of a synthetic approval or binding file authorizes nothing (the preflight and the
- * publish step verify signatures).
+ * tests/support/release-state.mjs: the three legitimate states of the release-commit edits pass, every partial or
+ * inconsistent state fails. The states are preparation (no attestation, private packages), release (the approval
+ * manifest in the private release commit or the release binding in the public snapshot) and development (no
+ * attestation, public packages continuing after a release). The attestation and the publication phase
+ * are separate: a development checkout is explicitly unattested. Synthetic manifests in the system temporary
+ * directory; nothing is published, and the presence of a synthetic approval or binding file authorizes nothing (the
+ * preflight and the publish step verify signatures).
  */
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,28 +42,33 @@ const workspace = (version, { isPrivate = true, mutate = () => {} } = {}) =>
     mutate(m, i);
     return m;
   });
-const approval = (version = RELEASE) => ({ schema: 'sqlorbit-ebsa-approval/1', release: { version, tag: 'alpha' } });
+const approval = (version = RELEASE) => ({ schema: 'sqlorbit-release-approval/1', release: { version, tag: 'alpha' } });
 /** The fields of a release binding that the release state reads: a synthetic file, never signed or verified here. */
-const binding = (version = RELEASE) => ({ schema: 'sqlorbit-release-binding/3', version, tag: 'alpha' });
+const binding = (version = RELEASE) => ({ schema: 'sqlorbit-release-binding/5', version, tag: 'alpha' });
 
 describe('release state: the legitimate states', () => {
   it('preparation: no approval manifest, 13 private packages at 0.1.0-alpha.0', () => {
-    assert.deepEqual(releaseState(checkout(), workspace(PREPARATION_VERSION)), { phase: 'preparation', version: PREPARATION_VERSION, problems: [] });
+    assert.deepEqual(releaseState(checkout(), workspace(PREPARATION_VERSION)), { phase: 'preparation', version: PREPARATION_VERSION, attestation: 'none', problems: [] });
   });
 
   it('release: the approval manifest, 13 public packages at its version, "private" dropped or false', () => {
-    assert.deepEqual(releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, problems: [] });
+    assert.deepEqual(releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, attestation: 'approval', problems: [] });
     assert.deepEqual(releaseState(checkout(approval()), workspace(RELEASE, { isPrivate: false, mutate: (m) => (m.private = false) })).problems, []);
   });
 
   it('public snapshot: the release binding instead of the approval manifest, 13 public packages at its version', () => {
-    assert.deepEqual(releaseState(checkout(undefined, binding()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, problems: [] });
+    assert.deepEqual(releaseState(checkout(undefined, binding()), workspace(RELEASE, { isPrivate: false })), { phase: 'release', version: RELEASE, attestation: 'binding', problems: [] });
+  });
+
+  it('development: either repository continuing after a release with no attestation, 13 public packages at a released version', () => {
+    const state = releaseState(checkout(undefined, undefined), workspace(RELEASE, { isPrivate: false }));
+    assert.deepEqual(state, { phase: 'development', version: RELEASE, attestation: 'none', problems: [] });
   });
 
   it('the real repository is in one of them, consistently', () => {
     const state = releaseState(repo);
     assert.deepEqual(state.problems, []);
-    assert.ok(['preparation', 'release'].includes(state.phase));
+    assert.ok(['preparation', 'release', 'development'].includes(state.phase));
   });
 });
 
@@ -101,15 +108,41 @@ describe('release state: partial or accidental transitions fail', () => {
     const both = releaseState(checkout(approval(), binding()), workspace(RELEASE, { isPrivate: false }));
     assert.deepEqual(both.problems, [`both ${APPROVAL_PATH} and ${BINDING_PATH} are present: the private release commit never carries the binding, and the public snapshot never carries the approval manifest`]);
     assert.ok(releaseState(checkout(undefined, '{ not json'), workspace(RELEASE, { isPrivate: false })).problems.includes(`${BINDING_PATH} is not valid JSON`));
-    for (const bad of [{}, { version: '0.1.0' }, { release: { version: RELEASE } }]) {
-      assert.ok(releaseState(checkout(undefined, bad), workspace(RELEASE, { isPrivate: false })).problems.includes(`${BINDING_PATH} names no X.Y.Z-alpha.N release version`), JSON.stringify(bad));
+    for (const bad of [{}, { version: '0.1' }, { release: { version: RELEASE } }]) {
+      assert.ok(releaseState(checkout(undefined, bad), workspace(RELEASE, { isPrivate: false })).problems.includes(`${BINDING_PATH} names no release version`), JSON.stringify(bad));
     }
   });
 
-  it('a malformed approval manifest, or one without an alpha release version', () => {
+  it('a malformed approval manifest, or one without a release version', () => {
     assert.ok(releaseState(checkout('{ not json'), workspace(RELEASE, { isPrivate: false })).problems.includes(`${APPROVAL_PATH} is not valid JSON`));
-    for (const bad of [{}, { release: { version: '0.1.0' } }, { release: { version: 1 } }]) {
-      assert.ok(releaseState(checkout(bad), workspace(RELEASE, { isPrivate: false })).problems.includes(`${APPROVAL_PATH} names no X.Y.Z-alpha.N release version`), JSON.stringify(bad));
+    for (const bad of [{}, { release: { version: '0.1' } }, { release: { version: 1 } }]) {
+      assert.ok(releaseState(checkout(bad), workspace(RELEASE, { isPrivate: false })).problems.includes(`${APPROVAL_PATH} names no release version`), JSON.stringify(bad));
     }
+  });
+});
+
+describe('post-release development: never an authorization', () => {
+  it('is explicitly unattested: development carries no approval and no binding', () => {
+    const state = releaseState(checkout(undefined, undefined), workspace(RELEASE, { isPrivate: false }));
+    assert.equal(state.phase, 'development');
+    assert.equal(state.attestation, 'none');
+    assert.equal(state.version, RELEASE);
+  });
+
+  it('public packages at the preparation version are never development', () => {
+    const r = releaseState(checkout(undefined, undefined), workspace(PREPARATION_VERSION, { isPrivate: false }));
+    assert.notEqual(r.phase, 'development');
+    assert.equal(r.problems.length, 13);
+  });
+
+  it('an inconsistent development checkout fails: a package behind, a loose pin, or one still private', () => {
+    const behind = releaseState(checkout(undefined, undefined), workspace(RELEASE, { isPrivate: false, mutate: (m, i) => i === 3 && (m.version = '0.1.0-alpha.2') }));
+    assert.notEqual(behind.phase, 'development');
+    assert.ok(behind.problems.length > 0);
+    const pin = releaseState(checkout(undefined, undefined), workspace(RELEASE, { isPrivate: false, mutate: (m, i) => i === 5 && (m.dependencies['@sqlorbit/p0'] = `^${RELEASE}`) }));
+    assert.deepEqual(pin, { phase: 'development', version: RELEASE, attestation: 'none', problems: [`@sqlorbit/p5 depends on @sqlorbit/p0@^${RELEASE}, not exactly ${RELEASE}`] });
+    const stillPrivate = releaseState(checkout(undefined, undefined), workspace(RELEASE, { isPrivate: false, mutate: (m, i) => i === 2 && (m.private = true) }));
+    assert.notEqual(stillPrivate.phase, 'development');
+    assert.ok(stillPrivate.problems.length > 0);
   });
 });

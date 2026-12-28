@@ -275,11 +275,11 @@ describe('failed statements: fail closed', () => {
   });
 
   it('an ignore pattern that throws does not let the SQL through: the failure is kept in its group', () => {
-    const exploding = /x/;
-    exploding.test = () => {
+    const lens = makeLens({ ignoreQueries: [/x/] });
+    // Put into SQLOrbit's own copy: a custom matcher cannot be configured.
+    (lens.options.ignoreQueries[0] as RegExp).test = () => {
       throw new Error('boom');
     };
-    const lens = makeLens({ ignoreQueries: [exploding] });
     const e = failedEvent(lens, 'SELECT secret_column FROM t')!;
     assert.deepEqual([e.info.sql, e.info.failureGroup], [WITHHELD, { dialect: 'postgres', statementType: 'SELECT', category: 'unknown' }]);
     assert.equal(lens.store.counters.ignored, 0);

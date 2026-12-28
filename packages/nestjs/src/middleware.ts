@@ -1,5 +1,5 @@
 import { Inject, Injectable, type NestMiddleware } from '@nestjs/common';
-import { hostHeaderValues, type DashboardHandler, type SQLOrbit } from '@sqlorbit/core';
+import { hostHeaderValues, type DashboardHandler, type RequestContext, type SQLOrbit } from '@sqlorbit/core';
 import { isUnderMount, matchedRoute, requestPathname, writeDashboardResponse } from '@sqlorbit/http';
 import type { NextFunction, Request, Response } from 'express';
 import { SQLORBIT, SQLORBIT_HANDLER, SQLORBIT_PATH } from './tokens';
@@ -74,6 +74,11 @@ export function markDashboardRequest(req: Request, _res: Response, next: NextFun
  * pipeline (guards, interceptors, pipes, handler), so that every query issued
  * while handling the request is attributed to it. Dashboard requests are not
  * scoped. Every dependency is injected by a string token (SEC-08).
+ *
+ * Failure isolation (PRD-13, M5): a failure inside SQLOrbit never reaches the application's request. The request is then
+ * simply not tracked: `next` runs exactly once, an exception the application raises from `next` propagates unchanged, and
+ * the response's `finish`/`close` listeners never throw (an exception there would be uncaught). Nothing is logged: an
+ * exception's message can carry request data, and the same rule holds in `@sqlorbit/http`'s `trackRequest`.
  */
 @Injectable()
 export class SQLOrbitContextMiddleware implements NestMiddleware {
@@ -83,12 +88,47 @@ export class SQLOrbitContextMiddleware implements NestMiddleware {
   ) {}
 
   use(req: Request, res: Response, next: NextFunction): void {
+    let ctx: RequestContext | undefined;
+    try {
+      ctx = this.begin(req, res);
+    } catch {
+      ctx = undefined; // diagnostics must not affect the request
+    }
+    if (ctx === undefined) return next();
+    let continued = false;
+    const proceed = () => {
+      continued = true;
+      next();
+    };
+    try {
+      this.lens.context.run(ctx, proceed);
+    } catch (err) {
+      // After `next` ran, the exception is the application's: it propagates unchanged. Before, it is SQLOrbit's.
+      if (continued) throw err;
+      next();
+    }
+  }
+
+  /** Opens the request scope, or returns undefined when the request is not tracked. May throw: `use` isolates it. */
+  private begin(req: Request, res: Response): RequestContext | undefined {
     const url = req.originalUrl ?? req.url;
-    if (!this.lens.enabled || dashboardRequests.has(req) || isDashboardUrl(url, this.path)) return next();
+    // An empty path: no dashboard is served (M4, dashboard: false), so no URL is the dashboard's.
+    if (!this.lens.enabled || dashboardRequests.has(req) || (this.path !== '' && isDashboardUrl(url, this.path))) return undefined;
     const ctx = this.lens.beginRequest(req.method, url);
-    const finish = () => this.lens.endRequest(ctx, res.statusCode, matchedRoute(req));
-    res.once('finish', finish);
-    res.once('close', finish); // aborted requests; endRequest is idempotent
-    this.lens.context.run(ctx, next);
+    // One listener for both events, run once (M5.1): 'close' follows 'finish' on every completed response, and covers aborted ones.
+    // `on` with a flag instead of two `once` wrappers, which allocated per request and ran the route lookup a second time.
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        this.lens.endRequest(ctx, res.statusCode, matchedRoute(req));
+      } catch {
+        // Diagnostics must not affect the response, and an exception from an event listener would be uncaught.
+      }
+    };
+    res.on('finish', finish);
+    res.on('close', finish);
+    return ctx;
   }
 }

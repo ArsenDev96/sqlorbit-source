@@ -25,7 +25,7 @@ requests started operations in each of Prisma's batching windows, so that statem
 across concurrent requests are recorded without a request instead of under the wrong one. Use the
 client returned by `$extends()` everywhere.
 
-This application installs the published `0.1.0-alpha.1` packages, so it runs outside this
+This application installs the published `0.1.0-alpha.2` packages, so it runs outside this
 repository: copy the folder, run `npm install` and `npx prisma generate` and start it against PostgreSQL. The
 project's own test, `npm run test:standalone:prisma`, installs it from packed tarballs instead. In bash
 (in PowerShell, set each variable with `$env:NAME = '…'` instead of `export`):

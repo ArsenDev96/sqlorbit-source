@@ -6,11 +6,11 @@
  * Everything runs against disposable Git repositories in the system temporary directory, with SSH keys generated for
  * the test and Git isolated from the user's configuration. Nothing is published to a real registry: only the hosted
  * publish-job layout tests contact one, a loopback mock registry in test mode (SQLORBIT_RELEASE_TEST=1). The
- * private preflight cannot pass here, because it needs EBSA-001's signed approval: its passing report is a labelled
+ * private preflight cannot pass here, because it needs the owner's signed approval: its passing report is a labelled
  * test fixture (PASSING_REPORT).
  *
- * This file is published and runs in the public snapshot, which does not contain the private-only full EBSA-001 check
- * (Step 283, O-4). Its fixture (split-release-fixture.mjs) therefore puts a labelled stand-in that refuses at that path
+ * This file is published and runs in the public snapshot, which does not contain the private-only full
+ * authorization check. Its fixture (split-release-fixture.mjs) therefore puts a labelled stand-in that refuses at that path
  * of the fixture's private repository, and no test here executes the full check. The three tests that do, including the
  * real command failing on the private repository, are in split-release.private.test.mjs (Step 284), unchanged.
  */
@@ -19,21 +19,21 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
-import { APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, integrityOf, sha256Of } from '../../scripts/release/lib.mjs';
+import { AUTHORIZATION_FUNCTION, GATES, integrityOf, sha256Of } from '../../scripts/release/lib.mjs';
 import {
   BINDING_PATH, BINDING_SCHEMA, LIMITATIONS, MANDATORY_SCANNERS, PENDING_CHECKS, PRIVACY_REPORT_SCHEMA, PRIVATE_CHECKS, PUBLICATION_CHECKS, SIGNATURE_PATH,
-  SPLIT_AMENDMENT_ID, bindingCandidate, createBinding, exportSnapshot, gitTreeId, privacyEvidenceProblems, readPackOutput, selectSnapshot, serialize, signBinding,
+  createBinding, exportSnapshot, gitTreeId, privacyEvidenceProblems, readPackOutput, selectSnapshot, serialize, signBinding,
   sameDirectory, snapshotDirectoryProblems, splitPublicationProblems,
 } from '../../scripts/release/snapshot.mjs';
-import { runPrivacyGate } from '../../scripts/release/privacy.mjs';
+import { SCANNER_PINS, runPrivacyGate } from '../../scripts/release/privacy.mjs';
 import { DESTINATION_PATH } from '../../scripts/release/public-repository.mjs';
 import { fakeScanners, isolatedNpmEnv, startMockRegistry } from './helpers.mjs';
 import {
-  repoRoot, VERSION, work, gitEnv, git, commitAll, write, json, fresh, RELEASE_SCRIPTS, byteOrder, sorted, EBSA_EXCLUDE, A2_PATH, A2_SHA256,
+  repoRoot, VERSION, work, gitEnv, git, commitAll, write, json, fresh, RELEASE_SCRIPTS, byteOrder, sorted, CHECK_EXCLUDE,
   POLICY_FIXTURE, BASE_ALLOWLIST, allowlistOf, ALLOWLIST, FIXTURE_DESTINATION, sources, tarballName, tarballOf, packDir, keygen, owner, other, signers,
   priv, R, packed, reportFile, bindingFile, snap, S, rebuilt, PASSING_REPORT, PASSING_AUTHORIZATION, privacyFile, PASSING_PRIVACY, plainSnapshot,
   PRIVACY_REFERENCES, privacyFor, signerLine, cli, rebuild, clone, bound, resigned, verify, failed, detail, rejected, FULL_CHECK_STAND_IN,
-  useSplitReleaseFixture, APPROVAL_FIXTURE,
+  useSplitReleaseFixture,
 } from './split-release-fixture.mjs';
 
 useSplitReleaseFixture({ fullCheck: 'stand-in' });
@@ -42,10 +42,17 @@ describe('positive controls', () => {
   it('T00: a genuine release verifies: signature, snapshot, source packages, package hashes and the bit-for-bit rebuild', () => {
     const r = verify(clone(), { rebuilt, expectCommit: S });
     assert.equal(r.result, 'VERIFIED', JSON.stringify(r.checks, null, 1));
-    assert.deepEqual(r.checks.filter((c) => c.state !== 'PASS').map((c) => `${c.id} ${c.state}`), ['B10 NOT RUN', 'B12 NOT RUN', 'B14 NOT RUN']);
+    assert.deepEqual(r.checks.filter((c) => c.state !== 'PASS').map((c) => `${c.id} ${c.state}`), ['B10 NOT RUN', 'B12 NOT RUN', 'B14 NOT RUN', 'B16 NOT RUN']);
     assert.deepEqual(r.pending.map((p) => [p.id, p.status]), PENDING_CHECKS.map((c) => [c.id, 'pending']));
     assert.deepEqual(r.limitations, [...LIMITATIONS]);
     assert.match(r.limitations[0], /does not show that the private source was reviewed, secure or trustworthy/);
+  });
+
+  it('the first public release has no parent: a snapshot commit with one is refused (B15)', () => {
+    const r = verify(clone((d) => { git(d, 'commit', '-q', '--allow-empty', '-m', 'the same content again'); }));
+    assert.deepEqual(failed(r), ['B15'], JSON.stringify(r.checks, null, 1));
+    assert.match(detail(r, 'B15'), /has 1 parent\(s\), but 0\.1\.0-alpha\.1 started the public history and has none/);
+    rejected(verify(clone(), { publicTip: S }), 'B15');
   });
 
   it('T00b: without a rebuild the result does not claim reproducibility, and the command fails unless a partial result is allowed', () => {
@@ -73,8 +80,8 @@ describe('positive controls', () => {
     assert.equal(git(dir, 'write-tree'), bound().snapshot.tree);
     assert.equal(gitTreeId(files), bound().snapshot.tree);
     assert.deepEqual(files.map((f) => f.path), ['.github/workflows/ci.yml', 'README.md', 'packages/core/index.js', 'packages/core/package.json',
-      'packages/http/index.js', 'packages/http/package.json', ...[...RELEASE_SCRIPTS.filter((f) => f !== 'ebsa.mjs').map((f) => `scripts/release/${f}`), DESTINATION_PATH].sort()]);
-    assert.ok(!files.some((f) => f.path === 'scripts/release/ebsa.mjs'), 'the full check is never exported (Step 283, O-4)');
+      'packages/http/index.js', 'packages/http/package.json', ...[...RELEASE_SCRIPTS.filter((f) => f !== 'authorization.private.mjs').map((f) => `scripts/release/${f}`), DESTINATION_PATH].sort()]);
+    assert.ok(!files.some((f) => f.path === 'scripts/release/authorization.private.mjs'), 'the full check is never exported');
     for (const f of files) assert.equal(git(priv, 'rev-parse', `${R}:${f.path}`), f.blob, f.path);
   });
 
@@ -322,6 +329,7 @@ describe('binding structure (B2, B3): re-signed by the key holder, still refused
 describe('what a signature cannot show (documented limitations)', () => {
   it('T26: a key holder who falsifies the private release commit passes public verification; only the private check (B10) finds it', () => {
     const dir = resigned((b) => { b.private.releaseCommit = 'c'.repeat(40); });
+    git(dir, 'reset', '-q', '--hard', git(dir, 'commit-tree', 'HEAD^{tree}', '-m', 'altered binding, no parent'));
     const own = rebuild(git(dir, 'rev-parse', 'HEAD'));
     const r = verify(dir, { rebuilt: own });
     assert.equal(r.result, 'VERIFIED', 'a consistent statement by the key holder cannot be refuted without the private repository');
@@ -369,16 +377,16 @@ describe('binding creation (private side): missing or failed evidence and unsupp
     refused(variant({ 'README.md': '# fixture\n\n**Status: NOT READY.** Not yet.\n' }), /README\.md is marked NOT READY: it may not be released/);
     // The verified fixture destination itself is accepted (the positive controls build their binding with it).
     assert.equal(createBinding(base()).schema, BINDING_SCHEMA);
-    assert.equal(BINDING_SCHEMA, 'sqlorbit-release-binding/3');
+    assert.equal(BINDING_SCHEMA, 'sqlorbit-release-binding/5');
   });
 
   it('a private preflight that failed, has problems, or is for another commit, tree, version or schema', () => {
-    refused({ preflightReport: report((r) => { r.ok = false; r.problems = ['EBSA-001: no approval manifest']; }) }, /the private preflight did not pass/);
+    refused({ preflightReport: report((r) => { r.ok = false; r.problems = ['release policy: no approval manifest']; }) }, /the private preflight did not pass/);
     refused({ preflightReport: report((r) => { r.problems = ['x']; }) }, /did not pass/);
     refused({ preflightReport: report((r) => { r.commit = 'd'.repeat(40); }) }, /report is for d{40}/);
     refused({ preflightReport: report((r) => { r.tree = 'e'.repeat(40); }) }, /names tree e{40}/);
     refused({ preflightReport: report((r) => { r.version = '0.1.0-alpha.9'; }) }, /is for 0\.1\.0-alpha\.9/);
-    refused({ preflightReport: report((r) => { r.schema = 'other'; }) }, /is not sqlorbit-private-preflight\/2/);
+    refused({ preflightReport: report((r) => { r.schema = 'other'; }) }, /is not sqlorbit-private-preflight\/3/);
     refused({ preflightReport: Buffer.from('not json') }, /not valid JSON/);
   });
 
@@ -406,8 +414,9 @@ describe('binding creation (private side): missing or failed evidence and unsupp
     refused({ tarballs: fresh('empty') }, /no release-manifest\.json/);
   });
 
-  it('unsupported release states: not the alpha line, another dist-tag, private or unpinned packages', () => {
-    refused({ version: '0.1.0', preflightReport: report((r) => { r.version = '0.1.0'; }) }, /not X\.Y\.Z-alpha\.N/);
+  it('unsupported release states: no release version, a dist-tag of another line, private or unpinned packages', () => {
+    refused({ version: '0.1.0', preflightReport: report((r) => { r.version = '0.1.0'; }) }, /dist-tag alpha is not "latest", the tag of 0\.1\.0/);
+    refused({ version: '0.1.0-rc.1', preflightReport: report((r) => { r.version = '0.1.0-rc.1'; }) }, /0\.1\.0-rc\.1/);
     refused({ tag: 'latest', preflightReport: report((r) => { r.tag = 'latest'; }) }, /dist-tag latest is not "alpha"/);
     refused({ tarballs: packDir(fresh('p'), R, { manifests: [{ ...sources['@sqlorbit/core'], private: true }, sources['@sqlorbit/http']] }) }, /@sqlorbit\/core is marked private/);
     refused({ tarballs: packDir(fresh('p'), R, { manifests: [sources['@sqlorbit/core'], { ...sources['@sqlorbit/http'], dependencies: { '@sqlorbit/core': '*' } }] }) }, /depends on @sqlorbit\/core@\*/);
@@ -489,7 +498,99 @@ describe('privacy evidence: no binding without a passing privacy gate, and no ve
     }
     const ok = verify(clone());
     assert.equal(ok.checks.find((c) => c.id === 'B11').state, 'PASS');
-    assert.match(detail(ok, 'B11'), /^PASS \(gate sqlorbit-public-privacy-gate\/1, gitleaks gitleaks-fixture, trufflehog trufflehog-fixture\)/);
+    assert.match(detail(ok, 'B11'), /^PASS \(gate sqlorbit-public-privacy-gate\/1, gitleaks v8\.30\.1 docker sha256:4b81af4c7b41, trufflehog 3\.90\.8 docker sha256:49d6b9258477\)/);
+  });
+
+  // R2-01 (second independent review): a mandatory real-scanner requirement is never met by a local-mode, stand-in,
+  // unpinned, skipped or partial scanner run, even when the gate itself says PASS.
+  it('R2-01: a PASS that is not evidence of the real, pinned scanners makes no binding (private side)', () => {
+    const SCANNER = /not real-scanner evidence/;
+    // A real run of the gate with stand-in scanners in their own runtime: the gate passes, the binding refuses.
+    const standIn = privacyFor({ scanners: fakeScanners() });
+    assert.equal(standIn.report.result, 'PASS', 'the gate itself passes: the refusal is the binding\'s');
+    refused({ privacyReport: Buffer.from(serialize(standIn.report)) }, /not real-scanner evidence: gitleaks ran in the "fixture" runtime, not from its pinned docker image.*trufflehog ran in the "fixture" runtime/);
+    // A real run whose scanners report another image ID than the pinned one (a moved tag, another build).
+    const WRONG = `sha256:${'0'.repeat(64)}`;
+    const otherPins = { ...SCANNER_PINS, gitleaks: { ...SCANNER_PINS.gitleaks, imageId: WRONG, digest: WRONG } };
+    const unpinned = privacyFor({ scanners: fakeScanners({ pinned: otherPins }) });
+    assert.equal(unpinned.report.result, 'PASS');
+    refused({ privacyReport: Buffer.from(serialize(unpinned.report)) }, new RegExp(`not real-scanner evidence: gitleaks: the image zricethezav/gitleaks:v8\\.30\\.1 is ${WRONG}, not the pinned`));
+    const cases = [
+      // --scanners local: unpinned executables on the host, the form privacy.mjs records for them.
+      [(r) => { Object.assign(r.scanners[1], { runtime: 'local', program: 'gitleaks' }); delete r.scanners[1].image; delete r.scanners[1].imageId; }, /gitleaks ran in the "local" runtime, not from its pinned docker image/],
+      [(r) => { r.scanners[2].runtime = 'local'; }, /trufflehog ran in the "local" runtime/],
+      [(r) => { r.scanners[1].image = 'zricethezav/gitleaks:latest'; }, /gitleaks ran zricethezav\/gitleaks:latest, not zricethezav\/gitleaks:v8\.30\.1/],
+      [(r) => { r.scanners[2].imageId = null; }, /trufflehog: the image trufflesecurity\/trufflehog:3\.90\.8 is not present locally/],
+      [(r) => { r.scanners[0].runtime = 'fixture'; }, /the gate's rules ran in the "fixture" runtime, not node/],
+      [(r) => { Object.assign(r.scanners[0], { image: SCANNER_PINS.gitleaks.image, imageId: SCANNER_PINS.gitleaks.imageId }); }, /the gate's rules ran in the "node" runtime with an image, not node with no image/],
+      [(r) => { r.scanners[0].image = SCANNER_PINS.gitleaks.image; }, /the gate's rules ran in the "node" runtime with an image, not node with no image/],
+      [(r) => { r.scanners[0].imageId = SCANNER_PINS.gitleaks.imageId; }, /the gate's rules ran in the "node" runtime with an image, not node with no image/],
+      // A scanner that skipped a target, failed on one, or scanned no bytes.
+      [(r) => { r.scanners[2].targets = r.scanners[2].targets.filter((t) => t.target === 'snapshot'); }, /trufflehog scanned snapshot, not exactly snapshot and tarballs/],
+      [(r) => { r.scanners[1].targets = []; }, /gitleaks scanned no target/],
+      [(r) => { r.scanners[1].targets[0].status = 'partial'; }, /gitleaks did not complete snapshot with bytes scanned/],
+      [(r) => { r.scanners[2].targets[1].bytesScanned = 0; }, /trufflehog did not complete tarballs with bytes scanned/],
+      [(r) => { r.scanners[1].targets.push({ ...r.scanners[1].targets[0] }); }, /gitleaks scanned snapshot, tarballs, snapshot, not exactly snapshot and tarballs/],
+      // One target whose label merely joins to the expected text is not two targets.
+      [(r) => { r.scanners[2].targets = [{ ...r.scanners[2].targets[0], target: 'snapshot,tarballs' }]; }, /trufflehog scanned snapshot,tarballs, not exactly snapshot and tarballs/],
+      [(r) => { r.scanners[2].targets[1].target = ['tarballs']; }, /trufflehog scanned snapshot, tarballs, not exactly snapshot and tarballs/],
+      // Failed or skipped scanners, even with the result edited to PASS.
+      [(r) => { r.scanners[1].status = 'failed'; }, /scanner gitleaks is failed, not completed.*not real-scanner evidence: gitleaks is failed, not completed/],
+      [(r) => { r.scanners[2].status = 'not-run'; }, /scanner trufflehog is not-run, not completed/],
+    ];
+    for (const [change, pattern] of cases) {
+      refused({ privacyReport: edited(change) }, pattern);
+      refused({ privacyReport: edited(change) }, SCANNER);
+    }
+    // Real-scanner evidence that belongs to another release commit or snapshot is refused as before.
+    refused({ privacyReport: edited((r) => { r.releaseCommit = 'f'.repeat(40); }) }, /the privacy report is for f{40}, not/);
+    refused({ privacyReport: edited((r) => { r.snapshot.tree = 'f'.repeat(40); }) }, /scanned the snapshot tree f{40}, not/);
+    // The positive control: the passing fixture report names the pinned identity and binds.
+    assert.deepEqual(createBinding(base()).privacy.scanners, [
+      { name: 'gate', version: 'sqlorbit-public-privacy-gate/1', status: 'completed', runtime: 'node', image: null, imageId: null },
+      { name: 'gitleaks', version: 'v8.30.1', status: 'completed', runtime: 'docker', image: SCANNER_PINS.gitleaks.image, imageId: SCANNER_PINS.gitleaks.imageId },
+      { name: 'trufflehog', version: '3.90.8', status: 'completed', runtime: 'docker', image: SCANNER_PINS.trufflehog.image, imageId: SCANNER_PINS.trufflehog.imageId },
+    ]);
+    // By its command: a local-mode report makes no binding file.
+    const out = fresh('b-local.json');
+    const localFile = fresh('privacy-local.json');
+    writeFileSync(localFile, serialize(standIn.report));
+    const cmd = cli(['binding', '--repo', priv, '--commit', R, '--version', VERSION, '--tag', 'alpha', '--allowlist', join(work, 'allowlist.json'), '--preflight-report', reportFile, '--privacy-report', localFile, '--tarballs', packed, '--out', out]);
+    assert.equal(cmd.status, 1, cmd.out);
+    assert.match(cmd.out, /not real-scanner evidence: gitleaks ran in the "fixture" runtime/);
+    assert.equal(existsSync(out), false);
+  });
+
+  it('R2-01: B11 publicly requires the bound runtime and immutable image identity of each scanner, and publication refuses without it', () => {
+    const cases = [
+      [(b) => { Object.assign(b.privacy.scanners[1], { runtime: 'local', image: null, imageId: null }); }, /gitleaks ran in the "local" runtime, not from its pinned docker image/],
+      [(b) => { b.privacy.scanners[2].runtime = 'fixture'; }, /trufflehog ran in the "fixture" runtime/],
+      [(b) => { b.privacy.scanners[1].imageId = `sha256:${'1'.repeat(64)}`; }, /gitleaks: the image zricethezav\/gitleaks:v8\.30\.1 is sha256:1{64}, not the pinned/],
+      [(b) => { b.privacy.scanners[2].image = 'trufflesecurity/trufflehog:latest'; }, /trufflehog ran "trufflesecurity\/trufflehog:latest", not trufflesecurity\/trufflehog:3\.90\.8/],
+      [(b) => { b.privacy.scanners[1].imageId = null; }, /gitleaks: the image zricethezav\/gitleaks:v8\.30\.1 is not present locally/],
+      [(b) => { b.privacy.scanners[0].imageId = SCANNER_PINS.gitleaks.imageId; }, /the gate is bound with the runtime "node", image null and image ID "sha256:4b81af4c/],
+      [(b) => { b.privacy.scanners[0].runtime = 'local'; }, /the gate is bound with the runtime "local", image null and image ID null, not its own rules/],
+      [(b) => { b.privacy.scanners[0].image = SCANNER_PINS.gitleaks.image; }, /the gate is bound with the runtime "node", image "zricethezav\/gitleaks:v8\.30\.1" and image ID null/],
+      [(b) => { b.privacy.scanners[2].status = 'skipped'; }, /trufflehog is skipped: missing scanner evidence is not a pass/],
+    ];
+    for (const [edit, pattern] of cases) {
+      const r = verify(resigned(edit));
+      rejected(r, 'B11');
+      assert.match(detail(r, 'B11'), pattern);
+      assert.ok(splitPublicationProblems(r).some((p) => /^release binding B11 is FAIL/.test(p)), 'publication refuses on B11');
+    }
+    // The registry digest is an accepted immutable identity (an image store that reports digests as IDs).
+    const digest = verify(resigned((b) => { b.privacy.scanners[1].imageId = SCANNER_PINS.gitleaks.digest; }));
+    assert.equal(digest.checks.find((c) => c.id === 'B11').state, 'PASS', detail(digest, 'B11'));
+    // The schema 3 form, which bound no runtime or image (the form of the historical 0.1.0-alpha.1 binding), is not this
+    // schema: the binding's form fails, so nothing is verified from it with this tooling.
+    const legacy = verify(resigned((b) => {
+      b.schema = 'sqlorbit-release-binding/3';
+      b.privacy.scanners = b.privacy.scanners.map(({ name, version, status }) => ({ name, version, status }));
+    }));
+    rejected(legacy, 'B2');
+    assert.match(detail(legacy, 'B2'), /schema is "sqlorbit-release-binding\/3", not sqlorbit-release-binding\/5/);
+    assert.match(detail(legacy, 'B2'), /must have exactly the fields name, version, status, runtime, image, imageId/);
   });
 
   it('with the private privacy report, B12 checks that it is the bound one and is evidence for this binding', () => {
@@ -567,7 +668,7 @@ describe('snapshot allowlist (schema 3): every unsafe, ambiguous or unexpected s
     assert.deepEqual(snapshotDirectoryProblems({ dir: out, files, allowlist: ALLOWLIST }), []);
     const r = cli(['check', '--repo', priv, '--commit', R, '--allowlist', join(work, 'allowlist.json'), '--snapshot', out]);
     assert.equal(r.status, 0, r.out);
-    assert.match(r.out, /RESULT: 11 files, each equal to its blob/);
+    assert.match(r.out, /RESULT: 12 files, each equal to its blob/);
   });
 
   it('a selected self-hosted workflow: by name, through a prefix, pinned in files, or by its runner under another name', () => {
@@ -575,10 +676,10 @@ describe('snapshot allowlist (schema 3): every unsafe, ambiguous or unexpected s
     assert.throws(() => select({ exact: ['README.md'], prefixes: ['.github/workflows/', 'packages/', 'scripts/'] }), /\.github\/workflows\/self-hosted-linux\.yml is a self-hosted workflow: it is never published, and the allowlist must exclude it explicitly/);
     assert.throws(() => select({ files: pin('.github/workflows/self-hosted-linux.yml') }), /conflicting: \.github\/workflows\/self-hosted-linux\.yml is in allowlist\.files, but it is a self-hosted workflow/);
     // Excluded explicitly, the prefix is accepted, and the workflow is not in the selection.
-    const ok = select({ exact: ['README.md'], prefixes: ['.github/workflows/', 'packages/', 'scripts/'], excludeRegex: ['^\\.github/workflows/self-hosted-[a-z0-9-]+\\.yml$', EBSA_EXCLUDE] });
+    const ok = select({ exact: ['README.md'], prefixes: ['.github/workflows/', 'packages/', 'scripts/'], excludeRegex: ['^\\.github/workflows/self-hosted-[a-z0-9-]+\\.yml$', CHECK_EXCLUDE] });
     assert.ok(!ok.files.some((f) => f.path.includes('self-hosted')));
     const { repo, commit } = changed({ '.github/workflows/nightly.yml': 'jobs:\n  test:\n    runs-on: [self-hosted, Linux]\n' });
-    assert.throws(() => select({ exact: ['README.md'], prefixes: ['.github/workflows/', 'packages/', 'scripts/'], excludeRegex: ['^\\.github/workflows/self-hosted-[a-z0-9-]+\\.yml$', EBSA_EXCLUDE], files: pin('.github/workflows/nightly.yml') }, repo, commit), /\.github\/workflows\/nightly\.yml runs on a self-hosted runner; it must not be published/);
+    assert.throws(() => select({ exact: ['README.md'], prefixes: ['.github/workflows/', 'packages/', 'scripts/'], excludeRegex: ['^\\.github/workflows/self-hosted-[a-z0-9-]+\\.yml$', CHECK_EXCLUDE], files: pin('.github/workflows/nightly.yml') }, repo, commit), /\.github\/workflows\/nightly\.yml runs on a self-hosted runner; it must not be published/);
   });
 
   it('a missing required source file, exact path or listed package', () => {
@@ -595,10 +696,10 @@ describe('snapshot allowlist (schema 3): every unsafe, ambiguous or unexpected s
     assert.throws(() => select(withTests, repo, commit), /tests\/release\/real\.private\.test\.mjs is a private-only file \(\*\.private\.\*\): it is never published, and the allowlist must exclude it explicitly/);
     assert.throws(() => select({ exact: ['.github/workflows/ci.yml', 'README.md', 'tests/release/real.private.test.mjs'] }, repo, commit), /conflicting: tests\/release\/real\.private\.test\.mjs is in allowlist\.exact, but it is a private-only file/);
     assert.throws(() => select({ ...withTests, files: pin('tests/release/public.test.mjs', 'tests/release/real.private.test.mjs') }, repo, commit), /is in allowlist\.files, but it is a private-only file/);
-    const ok = select({ ...withTests, excludeRegex: [EBSA_EXCLUDE, '^tests/(?:[^/]+/)*[^/]+\\.private\\.[^/]+$'] }, repo, commit);
+    const ok = select({ ...withTests, excludeRegex: [CHECK_EXCLUDE, '^tests/(?:[^/]+/)*[^/]+\\.private\\.[^/]+$'] }, repo, commit);
     assert.deepEqual(ok.files.map((f) => f.path), pin('tests/release/public.test.mjs'));
     // A never-published document: by name, inside a prefix, or under a never-published directory.
-    assert.throws(() => select({ exact: ['.github/workflows/ci.yml', 'EBSA-001.md', 'README.md'] }), /conflicting: EBSA-001\.md is in allowlist\.exact and in allowlist\.neverPublished/);
+    assert.throws(() => select({ exact: ['.github/workflows/ci.yml', 'README.md', 'RELEASE_POLICY.md'] }), /conflicting: RELEASE_POLICY\.md is in allowlist\.exact and in allowlist\.neverPublished/);
     assert.throws(() => select({ prefixes: ['docs/security-verification/', 'packages/', 'scripts/'] }), /conflicting: the prefix docs\/security-verification\/ lies inside docs\/, which is never published/);
     const notes = changed({ 'scripts/internal-notes.md': 'private notes\n' });
     assert.throws(() => select({ neverPublished: sorted([...BASE_ALLOWLIST.neverPublished, 'scripts/internal-notes.md']), files: pin('scripts/internal-notes.md') }, notes.repo, notes.commit), /conflicting: scripts\/internal-notes\.md is in allowlist\.files and in allowlist\.neverPublished/);
@@ -702,7 +803,7 @@ describe('snapshot allowlist (schema 3): every unsafe, ambiguous or unexpected s
     const review = cli(['select', '--repo', repo, '--commit', commit, '--allowlist', file, '--rules-only']);
     assert.equal(review.status, 0, review.out);
     assert.match(review.out, /^packages\/core\/extra\.js$/m);
-    assert.match(review.out, /12 files of [0-9a-f]{40}, file list sha256 [0-9a-f]{64}, snapshot tree [0-9a-f]{40} \(rules only: allowlist\.files not compared; NOT an approved file set\)/);
+    assert.match(review.out, /13 files of [0-9a-f]{40}, file list sha256 [0-9a-f]{64}, snapshot tree [0-9a-f]{40} \(rules only: allowlist\.files not compared; NOT an approved file set\)/);
   });
 
   it('a snapshot missing required build files: refused at selection, at export, and in an exported directory', () => {
@@ -728,9 +829,9 @@ describe('snapshot allowlist (schema 3): every unsafe, ambiguous or unexpected s
     const tampered = exported();
     write(tampered, 'README.md', '# changed\n');
     write(tampered, 'packages/extra/package.json', '{}\n');
-    write(tampered, 'EBSA-001.md', 'a private document\n');
+    write(tampered, 'RELEASE_POLICY.md', 'a private document\n');
     const q = snapshotDirectoryProblems({ dir: tampered, files, allowlist: ALLOWLIST });
-    for (const x of [/^README\.md differs from its blob/, /^unexpected file packages\/extra\/package\.json$/, /^unexpected package manifest packages\/extra\/package\.json$/, /^unexpected file EBSA-001\.md$/]) assert.ok(q.some((y) => x.test(y)), `${x}: ${q.join('; ')}`);
+    for (const x of [/^README\.md differs from its blob/, /^unexpected file packages\/extra\/package\.json$/, /^unexpected package manifest packages\/extra\/package\.json$/, /^unexpected file RELEASE_POLICY\.md$/]) assert.ok(q.some((y) => x.test(y)), `${x}: ${q.join('; ')}`);
     const c = cli(['check', '--repo', priv, '--commit', R, '--allowlist', join(work, 'allowlist.json'), '--snapshot', tampered]);
     assert.equal(c.status, 1);
     assert.match(c.out, /RESULT: REJECTED/);
@@ -769,7 +870,7 @@ describe('release.mjs: private preflight, public preflight and the publication r
     assert.match(r.out, /preflight --private runs on the private release commit, which must not carry release-binding\/binding\.json/);
   });
 
-  it('in the public release repository the preflight verifies the binding, without private history or EBSA-001 evidence', () => {
+  it('in the public release repository the preflight verifies the binding, without private history or evidence', () => {
     const dir = clone();
     const script = join(dir, 'scripts', 'release', 'release.mjs');
     const args = ['preflight', '--version', VERSION, '--tag', 'alpha', '--commit', S, '--confirm', confirm(S)];
@@ -777,7 +878,7 @@ describe('release.mjs: private preflight, public preflight and the publication r
     assert.equal(ok.status, 0, ok.out);
     assert.match(ok.out, /preflight: passed/);
     assert.match(ok.out, /release binding B1 PASS/);
-    assert.doesNotMatch(ok.out, /EBSA-001: /);
+    assert.doesNotMatch(ok.out, /release policy: /);
     assert.doesNotMatch(ok.out, /attested by the owner, not verifiable by this tool/);
     assert.ok(ok.out.includes(`assurance limitation: ${LIMITATIONS.at(-1)}`), 'the authorization statement is reported as the signer\'s, not independent review');
     for (const p of PENDING_CHECKS) assert.match(ok.out, new RegExp(`pending, not verified by this preflight: ${p.id}: `), p.id);
@@ -811,8 +912,8 @@ describe('release.mjs: private preflight, public preflight and the publication r
   it('outside test mode the public preflight still requires a public repository and CI on the published commit', () => {
     const r = release(join(clone(), 'scripts', 'release', 'release.mjs'), ['preflight', '--version', VERSION, '--tag', 'alpha', '--commit', S, '--confirm', confirm(S)], plainEnv({ SQLORBIT_EBSA_OWNER_SIGNERS: signers }));
     assert.equal(r.status, 1);
-    assert.match(r.out, /blocked: the repository is of unknown visibility: npm provenance \(G10\) needs a public repository/);
-    assert.match(r.out, /blocked: CI status not checked \(--check-ci\) \(G13\)/);
+    assert.match(r.out, /blocked: the repository is of unknown visibility: npm provenance needs a public repository/);
+    assert.match(r.out, /blocked: CI status not checked \(--check-ci\)/);
     assert.match(r.out, /blocked: this repository \(unknown\) is not the public destination fixture-owner\/fixture-public/);
   });
 
@@ -829,7 +930,7 @@ describe('release.mjs: private preflight, public preflight and the publication r
     for (const env of [plainEnv(), plainEnv({ SQLORBIT_RELEASE_TEST: '1', SQLORBIT_EBSA_OWNER_SIGNERS: signers })]) {
       const r = release(script, ['publish', '--manifest', join(work, 'no-such-manifest.json'), '--manifest-sha256', '0'.repeat(64), '--version', VERSION, '--tag', 'alpha', '--commit', S, '--execute', '--registry', 'http://127.0.0.1:9/'], env);
       assert.equal(r.status, 1);
-      assert.match(r.out, on ? /not-authorized: publishing refused: / : /not-authorized: publishing from a release binding is not enabled: EBSA-001 section 7 requires the full authorization check/);
+      assert.match(r.out, on ? /not-authorized: publishing refused: / : /not-authorized: publishing from a release binding is not enabled/);
       assert.doesNotMatch(r.out, /no-such-manifest|ENOENT/);
     }
   });
@@ -839,7 +940,7 @@ describe('release.mjs: private preflight, public preflight and the publication r
 // Step 283 (O-1 and O-4, PROPOSED, NOT ADOPTED): the private authorization result bound to the snapshot and the
 // tarballs, and fail-closed verification of it. Every case below must be refused; nothing here enables publication.
 
-describe('Step 283: the full check\'s result is bound by the signed binding, and nothing else makes a binding (private side)', () => {
+describe('the full check\'s result is bound by the signed binding, and nothing else makes a binding (private side)', () => {
   const base = () => ({ repo: priv, commit: R, version: VERSION, tag: 'alpha', allowlist: ALLOWLIST, preflightReport: Buffer.from(serialize(PASSING_REPORT)), privacyReport: PASSING_PRIVACY, tarballs: packed });
   const report = (change) => {
     const r = structuredClone(PASSING_REPORT);
@@ -849,53 +950,32 @@ describe('Step 283: the full check\'s result is bound by the signed binding, and
   const refused = (args, pattern) => assert.throws(() => createBinding({ ...base(), ...args }), pattern);
   const authz = (change) => ({ preflightReport: report((r) => change(r.authorization)) });
 
-  it('positive control: the binding states PASS of the full check for exactly R, with the amendment\'s digest and no private path', () => {
+  it('positive control: the binding states PASS of the full check for exactly R, and names the policy by digest', () => {
     const b = createBinding(base());
-    assert.deepEqual(b.private.authorization, { function: AUTHORIZATION_FUNCTION, result: 'PASS', gates: [...GATES], amendment: { id: SPLIT_AMENDMENT_ID, sha256: A2_SHA256 } });
+    assert.deepEqual(b.private.authorization, { function: AUTHORIZATION_FUNCTION, result: 'PASS', gates: [...GATES] });
     assert.equal(b.private.preflightReportSha256, sha256Of(Buffer.from(serialize(PASSING_REPORT))));
     assert.equal(b.private.policySha256, sha256Of(Buffer.from(POLICY_FIXTURE)));
     assert.equal(b.private.releaseCommit, R);
     assert.equal(b.packages.length, Object.keys(sources).length, 'every package of the snapshot, by digest');
-    assert.ok(!serialize(b).includes(A2_PATH), 'the binding names the amendment by identifier and digest only');
   });
 
   it('no authorization result, an old report schema, or a result that is not PASS from the full check', () => {
     refused({ preflightReport: report((r) => { delete r.authorization; }) }, /records no authorization result: no binding is made without the full check/);
     refused({ preflightReport: report((r) => { r.authorization = null; }) }, /records no authorization result/);
-    refused({ preflightReport: report((r) => { r.schema = 'sqlorbit-private-preflight/1'; }) }, /is not sqlorbit-private-preflight\/2/);
+    refused({ preflightReport: report((r) => { r.schema = 'sqlorbit-private-preflight/2'; }) }, /is not sqlorbit-private-preflight\/3/);
     refused(authz((a) => { a.result = 'FAIL'; a.problems = 3; }), /the full authorization check did not pass on the private release commit \(result "FAIL", 3 problem/);
     refused(authz((a) => { a.problems = 1; }), /the full authorization check did not pass/);
     refused(authz((a) => { a.result = 'PASSED'; }), /the full authorization check did not pass/);
     refused(authz((a) => { a.function = 'ebsaProblems'; }), /is not from releaseAuthorizationProblems\(\)/);
-    refused(authz((a) => { a.extra = true; }), /must have exactly the fields function, result, problems, gates, policySha256, approvalManifestSha256, amendment/);
+    refused(authz((a) => { a.extra = true; }), /must have exactly the fields function, result, problems, gates, policySha256, approvalManifestSha256$/m);
   });
 
-  it('a result that does not name exactly E1 to E10, or was made with another policy text or approval manifest', () => {
-    refused(authz((a) => { a.gates = GATES.filter((g) => g !== 'E7'); }), /must name exactly the gates E1, E2, E3, E4, E5, E6, E7, E8, E9, E10/);
-    refused(authz((a) => { a.gates = [...GATES, 'E11']; }), /must name exactly the gates/);
+  it('a result that does not name exactly the checks of the policy, or was made with another policy text or approval manifest', () => {
+    refused(authz((a) => { a.gates = GATES.filter((g) => g !== 'security-properties'); }), /must name exactly the gates owner-signature, policy, change-class, security-properties, findings, statements/);
+    refused(authz((a) => { a.gates = [...GATES, 'other']; }), /must name exactly the gates/);
     refused(authz((a) => { a.gates = [...GATES].reverse(); }), /must name exactly the gates/);
     refused(authz((a) => { a.policySha256 = '0'.repeat(64); }), /was not made with the policy text of this commit/);
     refused(authz((a) => { a.approvalManifestSha256 = '0'.repeat(64); }), /was not made with the approval manifest of this commit/);
-  });
-
-  it('the split-release amendment not adopted, another amendment, a changed text, or a policy that does not name it', () => {
-    refused(authz((a) => { a.amendment = null; }), /does not record the split-release amendment A2 as adopted: no split release without it/);
-    refused(authz((a) => { a.amendment.id = 'A1'; }), /does not record the split-release amendment A2 as adopted/);
-    refused(authz((a) => { a.amendment.path = '../outside.md'; }), /does not record the split-release amendment A2 as adopted/);
-    refused(authz((a) => { a.amendment.sha256 = 'f'.repeat(64); }), /the split-release amendment A2 recorded by the private preflight is not the text in this commit/);
-    refused(authz((a) => { a.amendment.path = 'README.md'; }), /is not the text in this commit/);
-    // A release commit whose policy text does not name the amendment's digest, with a report made for exactly it.
-    const dir = fresh('policy-variant');
-    execFileSync('git', ['clone', '-q', priv, dir], { env: gitEnv() });
-    const policy = `# synthetic policy fixture, not the policy\n\nSplit release: ${A2_PATH}.\n`;
-    write(dir, 'EBSA-001.md', policy);
-    const c = commitAll(dir, 'policy no longer names the digest');
-    const forC = report((r) => {
-      r.commit = c;
-      r.tree = git(dir, 'rev-parse', `${c}^{tree}`);
-      r.authorization.policySha256 = sha256Of(Buffer.from(policy));
-    });
-    assert.throws(() => createBinding({ ...base(), repo: dir, commit: c, preflightReport: forC, tarballs: packDir(fresh('p'), c) }), /the policy text of this commit does not name the split-release amendment A2 and its SHA-256/);
   });
 
   it('rule 9: a private-repository finding makes no binding, even when an exception names it', () => {
@@ -910,13 +990,12 @@ describe('Step 283: the full check\'s result is bound by the signed binding, and
   });
 });
 
-describe('Step 283: public verification of the authorization statement (B13), and the private report (B14)', () => {
-  it('a re-signed binding that states anything other than PASS of the full check under A2 is refused (B13)', () => {
+describe('public verification of the authorization statement (B13), and the private report (B14)', () => {
+  it('a re-signed binding that states anything other than PASS of the full check is refused (B13)', () => {
     rejected(verify(resigned((b) => { b.private.authorization.result = 'FAIL'; })), 'B13');
-    rejected(verify(resigned((b) => { b.private.authorization.gates = GATES.filter((g) => g !== 'E9'); })), 'B13');
+    rejected(verify(resigned((b) => { b.private.authorization.gates = GATES.filter((g) => g !== 'findings'); })), 'B13');
     rejected(verify(resigned((b) => { b.private.authorization.gates = []; })), 'B13');
     rejected(verify(resigned((b) => { b.private.authorization.function = 'somethingElse'; })), 'B13');
-    rejected(verify(resigned((b) => { b.private.authorization.amendment.id = 'A1'; })), 'B13');
     const r = verify(resigned((b) => { b.private.authorization.result = 'FAIL'; }));
     assert.match(detail(r, 'B13'), /the bound authorization result is FAIL, not PASS/);
   });
@@ -924,8 +1003,9 @@ describe('Step 283: public verification of the authorization statement (B13), an
   it('a binding without the statement, in the earlier schema, or with a malformed one fails its form (B2)', () => {
     rejected(verify(resigned((b) => { delete b.private.authorization; })), 'B2');
     rejected(verify(resigned((b) => { b.private.authorization = null; })), 'B2');
-    rejected(verify(resigned((b) => { b.private.authorization.amendment.sha256 = 'zz'; })), 'B2');
-    rejected(verify(resigned((b) => { delete b.private.authorization.amendment; })), 'B2');
+    rejected(verify(resigned((b) => { b.private.authorization.amendment = { id: 'A2' }; })), 'B2');
+    rejected(verify(resigned((b) => { delete b.private.policySha256; })), 'B2');
+    rejected(verify(resigned((b) => { b.schema = 'sqlorbit-release-binding/4'; })), 'B2');
     rejected(verify(resigned((b) => { b.schema = 'sqlorbit-release-binding/2'; })), 'B2');
   });
 
@@ -949,7 +1029,7 @@ describe('Step 283: public verification of the authorization statement (B13), an
     assert.match(detail(changed, 'B14'), /is not the bound one \(sha256 differs\)/);
     rejected(changed, 'B14');
     // The key holder binds a failing report by its digest: B13 still reads PASS, the private check finds it.
-    const failing = Buffer.from(serialize({ ...PASSING_REPORT, ok: false, problems: ['EBSA-001: E7 is NOT MET, not PASS'], authorization: { ...PASSING_AUTHORIZATION(), result: 'FAIL', problems: 1 } }));
+    const failing = Buffer.from(serialize({ ...PASSING_REPORT, ok: false, problems: ['release policy: a finding is open'], authorization: { ...PASSING_AUTHORIZATION(), result: 'FAIL', problems: 1 } }));
     const lied = verify(resigned((b) => { b.private.preflightReportSha256 = sha256Of(failing); }), { preflightReport: failing });
     assert.equal(lied.checks.find((c) => c.id === 'B13').state, 'PASS', 'the public statement alone is the signer\'s');
     rejected(lied, 'B14');
@@ -957,9 +1037,9 @@ describe('Step 283: public verification of the authorization statement (B13), an
   });
 });
 
-describe('Step 283: what the publish step of a split release would need (splitPublicationProblems); not enabled', () => {
+describe('what the publish step of a split release would need (splitPublicationProblems); not enabled', () => {
   it('the publication checks are the public ones, each required to PASS; the private ones are not among them', () => {
-    for (const id of ['R0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B11', 'B13']) assert.ok(PUBLICATION_CHECKS.includes(id), id);
+    for (const id of ['R0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B11', 'B13', 'B15']) assert.ok(PUBLICATION_CHECKS.includes(id), id);
     for (const id of PRIVATE_CHECKS) assert.ok(!PUBLICATION_CHECKS.includes(id), id);
   });
 
@@ -989,7 +1069,7 @@ describe('Step 283: what the publish step of a split release would need (splitPu
   });
 });
 
-describe('Step 283: release.mjs with the full check private-only (O-4)', () => {
+describe('release.mjs with the full check private-only', () => {
   const plainEnv = (extra = {}) => {
     const env = {};
     for (const [k, v] of Object.entries(process.env)) if (!/^(npm_|NPM_|NODE_AUTH_TOKEN$|ACTIONS_|GITHUB_|SQLORBIT_)/i.test(k)) env[k] = v;
@@ -1003,11 +1083,11 @@ describe('Step 283: release.mjs with the full check private-only (O-4)', () => {
 
   it('the public side never imports the full check statically, and the snapshot does not contain it', () => {
     const src = (f) => readFileSync(join(repoRoot, 'scripts', 'release', f), 'utf8');
-    assert.doesNotMatch(src('release.mjs'), /from '\.\/ebsa\.mjs'/);
-    assert.match(src('release.mjs'), /await import\('\.\/ebsa\.mjs'\)/);
-    assert.doesNotMatch(src('snapshot.mjs'), /ebsa\.mjs'/);
-    assert.equal(existsSync(join(snap, 'scripts', 'release', 'ebsa.mjs')), false);
-    assert.equal(existsSync(join(priv, 'scripts', 'release', 'ebsa.mjs')), true);
+    assert.doesNotMatch(src('release.mjs'), /^import [^;]*'\.\/authorization\.private\.mjs'/m);
+    assert.match(src('release.mjs'), /await import\('\.\/authorization\.private\.mjs'\)/);
+    assert.doesNotMatch(src('snapshot.mjs'), /authorization\.private/);
+    assert.equal(existsSync(join(snap, 'scripts', 'release', 'authorization.private.mjs')), false);
+    assert.equal(existsSync(join(priv, 'scripts', 'release', 'authorization.private.mjs')), true);
   });
 
   it('where the full check is missing, the single-repository preflight and publish step refuse; nothing passes by default', () => {
@@ -1020,13 +1100,13 @@ describe('Step 283: release.mjs with the full check private-only (O-4)', () => {
     const script = join(dir, 'scripts', 'release', 'release.mjs');
     const pre = release(script, ['preflight', '--version', VERSION, '--tag', 'alpha', '--commit', head, '--confirm', confirm(head)], plainEnv({ SQLORBIT_RELEASE_TEST: '1', SQLORBIT_EBSA_OWNER_SIGNERS: signers }));
     assert.equal(pre.status, 1, pre.out);
-    assert.match(pre.out, /blocked: EBSA-001: the full authorization check is not available in this checkout \(ERR_MODULE_NOT_FOUND\); nothing can be authorized here/);
+    assert.match(pre.out, /blocked: release policy: the full authorization check is not available in this checkout \(ERR_MODULE_NOT_FOUND\); nothing can be authorized here/);
     assert.match(pre.out, /nothing may be published/);
     const pub = release(script, ['publish', '--manifest', join(work, 'no-such-manifest.json'), '--manifest-sha256', '0'.repeat(64), '--version', VERSION, '--tag', 'alpha', '--commit', head, '--execute'], plainEnv({ SQLORBIT_EBSA_OWNER_SIGNERS: signers }));
     assert.equal(pub.status, 1);
-    assert.match(pub.out, /not-authorized: publishing refused: .*EBSA-001: the full authorization check is not available in this checkout/);
+    assert.match(pub.out, /not-authorized: publishing refused: .*release policy: the full authorization check is not available in this checkout/);
     // A private-side preflight there cannot record any authorization result.
-    const file = fresh('no-ebsa-report.json');
+    const file = fresh('no-check-report.json');
     const priv2 = release(script, ['preflight', '--private', '--report', file, '--version', VERSION, '--tag', 'alpha', '--commit', head, '--confirm', confirm(head)], plainEnv());
     assert.equal(priv2.status, 1);
     const rep = JSON.parse(readFileSync(file, 'utf8'));
@@ -1035,25 +1115,27 @@ describe('Step 283: release.mjs with the full check private-only (O-4)', () => {
   });
 
   it('in the public suite the fixture\'s stand-in for the full check authorizes nothing: the private preflight refuses and records no result', () => {
-    assert.equal(readFileSync(join(priv, 'scripts', 'release', 'ebsa.mjs'), 'utf8'), FULL_CHECK_STAND_IN);
+    assert.equal(readFileSync(join(priv, 'scripts', 'release', 'authorization.private.mjs'), 'utf8'), FULL_CHECK_STAND_IN);
     const file = fresh('stand-in-report.json');
     const r = release(join(priv, 'scripts', 'release', 'release.mjs'), ['preflight', '--private', '--report', file, '--version', VERSION, '--tag', 'alpha', '--commit', R, '--confirm', confirm(R)], plainEnv());
     assert.equal(r.status, 1, r.out);
-    assert.match(r.out, /blocked: EBSA-001: the full authorization check is not available in this checkout \(TEST FIXTURE stand-in, not the full authorization check: nothing is authorized\); nothing can be authorized here/);
+    assert.match(r.out, /blocked: release policy: the full authorization check is not available in this checkout \(TEST FIXTURE stand-in, not the full authorization check: nothing is authorized\); nothing can be authorized here/);
     const rep = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(rep.ok, false);
     assert.equal(rep.authorization, null);
     assert.throws(() => createBinding({ repo: priv, commit: R, version: VERSION, tag: 'alpha', allowlist: ALLOWLIST, preflightReport: readFileSync(file), privacyReport: PASSING_PRIVACY, tarballs: packed }), /the private preflight did not pass/);
   });
 
-  it('G13 as written: the private preflight refuses when the CI status of the private release commit was not checked', () => {
+  it('CI runs once, on the public commit: the private preflight has no CI check, and lists CI as deferred, never as passed', () => {
     const file = fresh('no-ci-report.json');
-    const r = release(join(priv, 'scripts', 'release', 'release.mjs'), ['preflight', '--private', '--report', file, '--version', VERSION, '--tag', 'alpha', '--commit', R, '--confirm', confirm(R)], plainEnv());
-    assert.equal(r.status, 1, r.out);
-    assert.match(r.out, /blocked: CI status of the private release commit not checked \(--check-ci\) \(G13\)/);
-    const rep = JSON.parse(readFileSync(file, 'utf8'));
-    assert.equal(rep.ok, false);
-    assert.ok(rep.problems.includes('CI status of the private release commit not checked (--check-ci) (G13)'), rep.problems.join('\n'));
+    const args = ['preflight', '--private', '--report', file, '--version', VERSION, '--tag', 'alpha', '--commit', R, '--confirm', confirm(R)];
+    const asked = release(join(priv, 'scripts', 'release', 'release.mjs'), [...args, '--check-ci'], plainEnv());
+    assert.equal(asked.status, 1);
+    assert.match(asked.out, /usage: preflight --private has no --check-ci/);
+    assert.equal(existsSync(file), false);
+    release(join(priv, 'scripts', 'release', 'release.mjs'), args, plainEnv());
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).deferred.find((d) => d.id === 'ci-on-published-commit').status, 'deferred');
+    assert.ok(PUBLICATION_CHECKS.length > 0 && !PUBLICATION_CHECKS.includes('ci-on-published-commit'), 'the public preflight checks it with --check-ci (release.yml)');
   });
 });
 
@@ -1065,173 +1147,6 @@ describe('the binding binds excepted findings only under the exception file the 
     assert.equal(make(PASSING_PRIVACY).private.releaseCommit, R, 'control: the approved file binds');
     const other = Buffer.from(serialize({ ...r, exceptions: { ...r.exceptions, sha256: '0'.repeat(64) } }));
     assert.throws(() => make(other), /the privacy report applied an exception file that .* does not approve for this snapshot and allowlist/);
-  });
-});
-
-describe('binding creation reads the approved candidate in its canonical form only, approval.candidate = { "commit": SHA }', () => {
-  const base = () => ({ repo: priv, commit: R, version: VERSION, tag: 'alpha', allowlist: ALLOWLIST, preflightReport: Buffer.from(serialize(PASSING_REPORT)), privacyReport: PASSING_PRIVACY, tarballs: packed });
-  /** The candidate the fixture owner approved: the commit the owner-signed R is made on (TEST FIXTURE). */
-  const C = () => git(priv, 'rev-parse', `${R}~1`);
-  const manifest = (change) => {
-    const a = JSON.parse(APPROVAL_FIXTURE);
-    change(a);
-    return Buffer.from(json(a));
-  };
-  const read = (approval, at = {}) => bindingCandidate({ repo: priv, commit: R, approval: Buffer.from(approval), ...at });
-  const refusedRead = (approval, pattern, at) => {
-    const r = read(approval, at);
-    assert.equal(r.candidate, null, `${approval}`);
-    assert.equal(r.problems.length, 1, r.problems.join('\n'));
-    assert.match(r.problems[0], pattern);
-  };
-  /** Every problem createBinding refuses with, or [] when it makes a binding. */
-  const problemsOf = (args) => {
-    try {
-      createBinding({ ...base(), ...args });
-      return [];
-    } catch (e) {
-      return e.message.split('; ');
-    }
-  };
-  /** A clone of the private fixture whose approval manifest is `bytes`, committed on top, with a report for exactly it. */
-  const withManifest = (bytes) => {
-    const dir = fresh('candidate-variant');
-    execFileSync('git', ['clone', '-q', priv, dir], { env: gitEnv() });
-    write(dir, APPROVAL_PATH, bytes.toString('utf8'));
-    const commit = commitAll(dir, 'approval manifest variant');
-    const r = structuredClone(PASSING_REPORT);
-    r.commit = commit;
-    r.tree = git(dir, 'rev-parse', `${commit}^{tree}`);
-    r.authorization.approvalManifestSha256 = sha256Of(bytes);
-    return { repo: dir, commit, preflightReport: Buffer.from(serialize(r)), tarballs: packDir(fresh('candidate-packed'), commit) };
-  };
-  const CANDIDATE_PROBLEM = /approval\.candidate|names no candidate commit/;
-
-  it('1. positive control: the canonical object is read, recorded in the binding, and raises no candidate problem in a variant commit', () => {
-    assert.deepEqual(JSON.parse(APPROVAL_FIXTURE).candidate, { commit: C() });
-    assert.deepEqual(read(APPROVAL_FIXTURE), { candidate: C(), problems: [] });
-    assert.equal(createBinding(base()).private.candidate, C());
-    const v = withManifest(Buffer.from(APPROVAL_FIXTURE));
-    const p = problemsOf(v);
-    assert.ok(!p.some((m) => CANDIDATE_PROBLEM.test(m)), p.join('\n'));
-  });
-
-  it('2. a plain string, the form binding creation used to read, is refused, by the reader and by createBinding', () => {
-    const plain = manifest((a) => { a.candidate = C(); });
-    refusedRead(plain, /names no candidate commit: approval\.candidate must be exactly \{ "commit": "<40-character SHA>" \}/);
-    const p = problemsOf(withManifest(plain));
-    assert.ok(p.some((m) => /names no candidate commit: approval\.candidate must be exactly/.test(m)), p.join('\n'));
-  });
-
-  it('3. a missing candidate, null, a manifest that is not a JSON object, or not JSON at all', () => {
-    refusedRead(manifest((a) => { delete a.candidate; }), /names no candidate commit/);
-    refusedRead(manifest((a) => { a.candidate = null; }), /names no candidate commit/);
-    for (const bytes of ['"x"\n', '[]\n', 'null\n', '42\n']) refusedRead(bytes, /names no candidate commit/);
-    refusedRead('{ not json', /is not valid JSON/);
-    const p = problemsOf(withManifest(manifest((a) => { delete a.candidate; })));
-    assert.ok(p.some((m) => /names no candidate commit/.test(m)), p.join('\n'));
-  });
-
-  it('4. an object without exactly the field commit: empty, another name, an extra field, or an array', () => {
-    refusedRead(manifest((a) => { a.candidate = {}; }), /must be exactly \{ "commit"/);
-    refusedRead(manifest((a) => { a.candidate = { sha: C() }; }), /must be exactly \{ "commit"/);
-    refusedRead(manifest((a) => { a.candidate = { commit: C(), date: '2026-11-28' }; }), /must be exactly \{ "commit"/);
-    refusedRead(manifest((a) => { a.candidate = [C()]; }), /must be exactly \{ "commit"/);
-    refusedRead(manifest((a) => { a.candidate = { candidate: { commit: C() } }; }), /must be exactly \{ "commit"/);
-  });
-
-  it('5. a malformed commit SHA: uppercase, short, long, not hex, empty, or not a string', () => {
-    for (const bad of [C().toUpperCase(), C().slice(0, 39), `${C()}0`, C().slice(0, 7), 'g'.repeat(40), '', ` ${C()}`, 42, null, true, { commit: C() }]) {
-      refusedRead(manifest((a) => { a.candidate = { commit: bad }; a.owner.candidateApproval.commit = bad; }), /approval\.candidate\.commit must be a full 40-character lowercase SHA/);
-    }
-  });
-
-  it('6. a candidate that is not the approved ancestor of this release commit: R itself, unknown, off its history, or later', () => {
-    refusedRead(manifest((a) => { a.candidate.commit = R; a.owner.candidateApproval.commit = R; }), /is the release commit itself/);
-    refusedRead(manifest((a) => { a.candidate.commit = '0'.repeat(40); a.owner.candidateApproval.commit = '0'.repeat(40); }), /is not a commit in this repository/);
-    // A commit of the same repository on another line of history, and one made after R.
-    const dir = fresh('candidate-side');
-    execFileSync('git', ['clone', '-q', priv, dir], { env: gitEnv() });
-    git(dir, 'checkout', '-q', '-b', 'side', C());
-    write(dir, 'side.txt', 'another line of history\n');
-    const side = commitAll(dir, 'side commit');
-    git(dir, 'checkout', '-q', '-B', 'later', R);
-    write(dir, 'later.txt', 'after the release commit\n');
-    const later = commitAll(dir, 'later commit');
-    for (const other of [side, later]) {
-      refusedRead(manifest((a) => { a.candidate.commit = other; a.owner.candidateApproval.commit = other; }), /is not an ancestor of the release commit/, { repo: dir });
-    }
-    // The same manifest read for another release commit: the candidate itself, or a commit outside its history.
-    refusedRead(APPROVAL_FIXTURE, /is the release commit itself/, { commit: C() });
-    git(dir, 'checkout', '-q', '--orphan', 'lone');
-    const lone = commitAll(dir, 'a commit with no history');
-    refusedRead(APPROVAL_FIXTURE, /is not an ancestor of the release commit/, { repo: dir, commit: lone });
-  });
-
-  it('7. an approved, canonical candidate still makes no binding without a passing private preflight and full check', () => {
-    assert.equal(read(APPROVAL_FIXTURE).candidate, C());
-    const report = (change) => {
-      const r = structuredClone(PASSING_REPORT);
-      change(r);
-      return Buffer.from(serialize(r));
-    };
-    for (const [change, pattern] of [
-      [(r) => { delete r.authorization; }, /records no authorization result: no binding is made without the full check/],
-      [(r) => { r.authorization.result = 'FAIL'; r.authorization.problems = 1; }, /the full authorization check did not pass on the private release commit/],
-      [(r) => { r.ok = false; r.problems = ['EBSA-001: synthetic failure']; }, /the private preflight did not pass/],
-      [(r) => { r.authorization.amendment = null; }, /does not record the split-release amendment A2 as adopted/],
-    ]) {
-      const p = problemsOf({ preflightReport: report(change) });
-      assert.ok(p.some((m) => pattern.test(m)), `${pattern}\n${p.join('\n')}`);
-      assert.ok(!p.some((m) => CANDIDATE_PROBLEM.test(m)), 'the refusal is not about the candidate');
-    }
-    assert.ok(problemsOf({ preflightReport: Buffer.from('{ not json') }).includes('the private preflight report is not valid JSON'));
-  });
-
-  it('8. an approved, canonical candidate still makes no binding without passing privacy evidence', () => {
-    const r = JSON.parse(PASSING_PRIVACY.toString('utf8'));
-    for (const [privacyReport, pattern] of [
-      [null, /no privacy report \(privacy\.mjs scan\)/],
-      [Buffer.from(serialize({ ...r, result: 'BLOCKED' })), /the privacy gate did not pass \(result "BLOCKED"\)/],
-      [Buffer.from(serialize({ ...r, result: 'INCOMPLETE' })), /the privacy gate did not pass \(result "INCOMPLETE"\)/],
-      [Buffer.from(serialize({ ...r, scanners: r.scanners.map((s, i) => (i ? s : { ...s, status: 'not-run' })) })), /is not-run, not completed: missing scanner evidence is never a pass/],
-    ]) {
-      const p = problemsOf({ privacyReport });
-      assert.ok(p.some((m) => pattern.test(m)), `${pattern}\n${p.join('\n')}`);
-      assert.ok(!p.some((m) => CANDIDATE_PROBLEM.test(m)), 'the refusal is not about the candidate');
-    }
-  });
-
-  it('9. incomplete owner approval: no candidate approval, another approved commit, or no owner record at all', () => {
-    for (const change of [
-      (a) => { delete a.owner.candidateApproval; },
-      (a) => { a.owner.candidateApproval = { date: '2026-11-28' }; },
-      (a) => { a.owner.candidateApproval.commit = 'b'.repeat(40); },
-      (a) => { delete a.owner; },
-    ]) {
-      const bytes = manifest(change);
-      refusedRead(bytes, /is not the candidate the owner approved \(approval\.owner\.candidateApproval\.commit\)/);
-      const p = problemsOf(withManifest(bytes));
-      assert.ok(p.some((m) => /is not the candidate the owner approved/.test(m)), p.join('\n'));
-    }
-  });
-
-  it('10. the successful fixture binding stays inside its test boundary: a labelled fixture manifest, and only the labelled passing report binds', () => {
-    const a = JSON.parse(APPROVAL_FIXTURE);
-    assert.equal(a.schema, 'fixture', 'the fixture manifest is not an EBSA-001 approval (sqlorbit-ebsa-approval/1)');
-    assert.equal(a.owner.name, 'Ada Fixture');
-    // The real private preflight of the fixture's R runs the labelled stand-in, refuses, and its report binds nothing.
-    assert.equal(readFileSync(join(priv, 'scripts', 'release', 'ebsa.mjs'), 'utf8'), FULL_CHECK_STAND_IN);
-    const file = fresh('candidate-stand-in-report.json');
-    const env = {};
-    for (const [k, v] of Object.entries(process.env)) if (!/^(npm_|NPM_|NODE_AUTH_TOKEN$|ACTIONS_|GITHUB_|SQLORBIT_)/i.test(k)) env[k] = v;
-    const out = spawnSync(process.execPath, [join(priv, 'scripts', 'release', 'release.mjs'), 'preflight', '--private', '--report', file, '--version', VERSION, '--tag', 'alpha', '--commit', R, '--confirm', `publish @sqlorbit ${VERSION} from ${R}`], { encoding: 'utf8', env });
-    assert.equal(out.status, 1, `${out.stdout}${out.stderr}`);
-    const p = problemsOf({ preflightReport: readFileSync(file) });
-    assert.ok(p.some((m) => /the private preflight did not pass/.test(m)), p.join('\n'));
-    assert.ok(p.some((m) => /records no authorization result/.test(m)), p.join('\n'));
-    // Only the labelled TEST FIXTURE report binds, and only for the fixture's R.
-    assert.equal(createBinding(base()).private.releaseCommit, R);
   });
 });
 
@@ -1342,7 +1257,7 @@ describe('release.yml jobs in the hosted layout: publish --execute (B6) and the 
     return { ...env, SQLORBIT_RELEASE_TEST: '1', SQLORBIT_EBSA_OWNER_SIGNERS: signers };
   };
   const status = (dir) => git(dir, 'status', '--porcelain', '--untracked-files=all');
-  // The registry as npm staging left it (EBSA-001 AM-9): each package exists, with only the placeholder 0.0.0-stage as
+  // The registry as npm staging left it: each package exists, with only the placeholder 0.0.0-stage as
   // latest. Each request records the checkout's working tree as it is when the request arrives.
   const stagedRegistry = async (dir) => {
     const mock = await startMockRegistry({ token: TOKEN });

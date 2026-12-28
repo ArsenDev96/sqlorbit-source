@@ -10,17 +10,22 @@ requests started each operation.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/prisma@0.1.0-alpha.1 @prisma/client @prisma/adapter-pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/prisma@0.1.0-alpha.2 @prisma/client @prisma/adapter-pg
 npm install --save-dev prisma@7.10.1
 ```
+
+> **On MariaDB or MySQL, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values from
+> the SQL it shows, but for connections recorded through this package it is **not established** that this always works on these
+> servers. The security assessment for this version covers only `@sqlorbit/mysql2` used directly, in named configurations.
+> Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Details](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 Use `@prisma/adapter-mariadb` for MariaDB/MySQL. Pin Prisma's version: npm's `latest` tag for
 `prisma` may point at a newer major, which is not supported (at the time of writing it is a Prisma 8

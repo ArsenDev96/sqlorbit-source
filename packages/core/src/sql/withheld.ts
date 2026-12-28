@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { isErrorCategory } from '../errors/classify';
+import { ERROR_CATEGORIES, canonical } from '../errors/classify';
 import type { ErrorCategory, FailureGroup, SqlDialect, StatementType } from '../types';
 
 /**
@@ -30,22 +30,25 @@ export const FAILED_FALLBACK_FINGERPRINT = `x${'0'.repeat(32)}`;
 const KEY = randomBytes(32);
 const DOMAIN = 'sqlorbit/failed-group/v2';
 
-const DIALECTS: ReadonlySet<string> = new Set<SqlDialect>(['mysql', 'postgres', 'sqlite', 'generic']);
-const STATEMENT_TYPES: ReadonlySet<string> = new Set<StatementType>(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'TRANSACTION', 'DDL', 'SET', 'META', 'CALL', 'OTHER']);
+const DIALECTS = canonical<SqlDialect>(['mysql', 'postgres', 'sqlite', 'generic']);
+const STATEMENT_TYPES = canonical<StatementType>(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'TRANSACTION', 'DDL', 'SET', 'META', 'CALL', 'OTHER']);
+const CATEGORIES = canonical(ERROR_CATEGORIES);
+
+// What the next three return is always the string of the fixed set, never the equal one that was given (see canonical).
 
 /** `type` when it is one of the fixed statement types, otherwise OTHER: never arbitrary text. */
 export function knownStatementType(type: unknown): StatementType {
-  return typeof type === 'string' && STATEMENT_TYPES.has(type) ? (type as StatementType) : 'OTHER';
+  return (typeof type === 'string' ? STATEMENT_TYPES.get(type) : undefined) ?? 'OTHER';
 }
 
 /** `dialect` when it is one of the fixed dialects, otherwise generic. */
 export function knownDialect(dialect: unknown): SqlDialect {
-  return typeof dialect === 'string' && DIALECTS.has(dialect) ? (dialect as SqlDialect) : 'generic';
+  return (typeof dialect === 'string' ? DIALECTS.get(dialect) : undefined) ?? 'generic';
 }
 
 /** `category` when it is one of the fixed error categories, otherwise unknown. */
 export function knownCategory(category: unknown): ErrorCategory {
-  return isErrorCategory(category) ? category : 'unknown';
+  return (typeof category === 'string' ? CATEGORIES.get(category) : undefined) ?? 'unknown';
 }
 
 /** The failure group of a failed event: each label validated against its fixed set, whatever the caller passes. */

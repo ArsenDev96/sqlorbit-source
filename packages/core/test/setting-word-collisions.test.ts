@@ -53,7 +53,6 @@ describe('setting-word collisions: SQLite PRAGMA', () => {
       'PRAGMA foreign_keys = ON',
       'PRAGMA foreign_keys = OFF',
       'PRAGMA foreign_keys(ON)',
-      'PRAGMA recursive_triggers = TRUE',
       'PRAGMA defer_foreign_keys = yes',
       'PRAGMA trusted_schema = OFF',
       'PRAGMA query_only = ON',
@@ -77,6 +76,7 @@ describe('setting-word collisions: SQLite PRAGMA', () => {
       'PRAGMA table_info(users)',
       'PRAGMA busy_timeout = ?',
     ]) assert.equal(sqlite(sql), sql);
+    assert.equal(sqlite('PRAGMA recursive_triggers = TRUE'), 'PRAGMA recursive_triggers = ?'); // SC-1: a Boolean is a value
   });
 
   it('gives a passphrase that is a kept word the fingerprint of any other', () => {
@@ -148,7 +148,6 @@ describe('setting-word collisions: PostgreSQL settings', () => {
       'ALTER SYSTEM SET log_min_messages = warning',
       'SET log_min_error_statement = error',
       'SET standard_conforming_strings = ON',
-      'SET check_function_bodies = FALSE',
       'SET row_security = OFF',
       'SET enable_seqscan = OFF',
       'SET LOCAL enable_hashjoin = ON',
@@ -172,6 +171,7 @@ describe('setting-word collisions: PostgreSQL settings', () => {
       'SET app.x TO DEFAULT',
       'SET x FROM CURRENT',
     ]) assertKeptOrWithheld(pg(sql), sql, sql);
+    assert.equal(pg('SET check_function_bodies = FALSE'), 'SET check_function_bodies = ?'); // SC-1: a Boolean is a value
   });
 
   it('gives a value that is a kept word the fingerprint of any other', () => {

@@ -9,6 +9,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { PUBLISH_CONDITIONS } from '../support/release-state.mjs';
+import { CI_CONDITIONAL_STEPS, CI_JOBS } from '../../scripts/release/lib.mjs';
 import { usesSelfHostedRunner } from '../../scripts/release/snapshot.mjs';
 import { SELF_HOSTED, jobs, permissionsOf, steps, workflows } from './workflow-text.mjs';
 
@@ -50,6 +51,14 @@ describe('GitHub Actions: every workflow', () => {
     }
   });
 
+  it('CI runs once per release, on the exact public commit, and costs nothing in a private repository', () => {
+    const ci = workflows['ci.yml'];
+    assert.match(ci, /\non:\n {2}push:\n {4}branches: \['candidate\/\*\*'\]\n {2}pull_request:\n {2}workflow_dispatch:\n/);
+    for (const [id, block] of Object.entries(jobs(ci))) {
+      assert.match(block, /\n {4}if: \$\{\{ !github\.event\.repository\.private \|\| github\.event_name == 'workflow_dispatch' \}\}\n {4}runs-on: /, `${id} would use paid minutes in a private repository`);
+    }
+  });
+
   it('CI is read-only: no OIDC token, no secrets, no publishing', () => {
     const ci = workflows['ci.yml'];
     assert.match(ci, /\npermissions:\n {2}contents: read\n/);
@@ -81,7 +90,7 @@ describe('GitHub Actions: release.yml', () => {
 
   it('keeps the publish job disabled, or enabled on main only, and always behind the protected environment', () => {
     // Enabling the job is a legitimate, reviewed step (RELEASING.md section 7), so both forms pass; any other
-    // condition, or none, fails. Enabled, the job still cannot publish without the preflight and EBSA-001.
+    // condition, or none, fails. Enabled, the job still cannot publish without the preflight and the signed binding.
     const conditions = [...byId.publish.matchAll(/\n {4}if: (.*)\n/g)].map((m) => m[1]);
     assert.equal(conditions.length, 1, 'the publish job has exactly one job-level condition');
     assert.ok(PUBLISH_CONDITIONS.includes(conditions[0]), `the publish job's condition is ${conditions[0]}; allowed: ${PUBLISH_CONDITIONS.join(' or ')}`);
@@ -90,15 +99,14 @@ describe('GitHub Actions: release.yml', () => {
     assert.match(byId.build, /\n {4}needs: preflight\n/);
   });
 
-  it('publishes without installing, caching or a token, under the alpha tag only', () => {
+  it('publishes without installing, caching or a token, and lets the version alone decide the dist-tag', () => {
     assert.doesNotMatch(byId.publish, /npm (ci|install)|cache:|registry-url|secrets\.|NODE_AUTH_TOKEN|_authToken/);
     assert.doesNotMatch(release, /secrets\./);
     const publishRuns = [...release.matchAll(/run: (node scripts\/release\/release\.mjs publish .*)/g)].map((m) => m[1]);
     assert.equal(publishRuns.length, 2);
-    for (const r of publishRuns) assert.match(r, /--tag alpha /);
     assert.equal(publishRuns.filter((r) => r.includes('--execute')).length, 1);
     assert.ok(byId.publish.includes('--execute') && !byId.build.includes('--execute'));
-    assert.doesNotMatch(release, /--tag latest|dist-tag/);
+    assert.doesNotMatch(release, /--(?:expect-)?tag\b|npm dist-tag/, 'no workflow line names a tag');
   });
 
   it('runs install scripts only in the build job, and pins Node.js 24.22.2 (npm 11.19.1) everywhere', () => {
@@ -119,11 +127,47 @@ describe('GitHub Actions: release.yml', () => {
     for (const [id, block] of Object.entries(byId)) assert.match(block, /ref: \$\{\{ inputs\.commit \}\}/, id);
   });
 
-  it('runs the preflight with the CI check (G13) and the main-branch check', () => {
+  it('runs the preflight with the CI check and the main-branch check', () => {
     assert.match(byId.preflight, /release\.mjs preflight .*--check-ci --require-branch main/);
   });
 
-  it('EBSA-001: the owner\'s signing keys reach the preflight and the publish step from a repository variable only', () => {
+  it('the CI check knows exactly the jobs and steps of ci.yml, and nothing in that file may fail unseen', () => {
+    const ci = workflows['ci.yml'];
+    const declared = {};
+    const conditional = {};
+    for (const block of Object.values(jobs(ci))) {
+      assert.match(block, /\n    if: \$\{\{ !github\.event\.repository\.private \|\| github\.event_name == 'workflow_dispatch' \}\}\n/, 'on a push to the public repository every job runs');
+      // The matrix: one list of one key, or the entries of `include`.
+      const list = /\n {8}(\w+): \[(.*)\]\n/.exec(block);
+      const include = /\n {8}include:\n((?: {10,}.*\n)+)/.exec(block);
+      const values = list ? list[2].split(',').map((v) => ({ [list[1]]: v.trim().replaceAll("'", '') }))
+        : include ? include[1].split(/^ {10}- /m).slice(1).map((e) => Object.fromEntries(e.trim().split('\n').map((l) => /^\s*(\w+): (.*)$/.exec(l).slice(1).map((v) => v.replaceAll("'", ''))))) : [{}];
+      assert.equal(/\n {4}strategy:/.test(block), Boolean(list || include), 'a matrix in a form this test reads');
+      for (const m of values) {
+        const fill = (s) => s.replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, k) => m[k]);
+        const name = fill(/\n {4}name: (.*)\n/.exec(`\n${block}`)[1]);
+        declared[name] = [];
+        for (const s of steps(block.slice(block.indexOf('\n    steps:\n')))) {
+          const title = /^ +- name: (.*)$/m.exec(s)?.[1] ?? /^ +- (run: npm run .*)$/m.exec(s)?.[1].replace('run: ', 'Run ');
+          const when = /^ +if: (.*)$/m.exec(s)?.[1];
+          if (!title || /\(informational\)$/.test(title)) { assert.equal(when, undefined, s); continue; }
+          if (when) {
+            const key = /^matrix\.(\w+)$/.exec(when)?.[1];
+            assert.ok(key, `a condition this test does not read: ${when}`);
+            conditional[title] ??= [];
+            if (m[key] !== 'true') continue;
+            conditional[title].push(name);
+          }
+          declared[name].push(fill(title));
+        }
+      }
+    }
+    assert.deepEqual(Object.fromEntries(Object.entries(CI_JOBS).map(([k, v]) => [k, [...v]])), declared);
+    assert.deepEqual(Object.fromEntries(Object.entries(CI_CONDITIONAL_STEPS).map(([k, v]) => [k, [...v]])), conditional);
+    assert.doesNotMatch(ci, /continue-on-error|\|\| true/);
+  });
+
+  it('the owner\'s signing keys reach the preflight and the publish step from a repository variable only', () => {
     for (const id of ['preflight', 'verify', 'publish']) {
       assert.match(byId[id], /\n {10}SQLORBIT_EBSA_OWNER_SIGNERS: \$\{\{ vars\.SQLORBIT_EBSA_OWNER_SIGNERS \}\}\n/, `${id} must pass the owner's keys from vars`);
     }
@@ -142,7 +186,7 @@ describe('GitHub Actions: release.yml', () => {
     assert.ok(verifyRun, 'the verify job runs snapshot.mjs verify');
     // D-1 (run 48846061664): without --tarballs, B8 is NOT RUN, the result is VERIFIED-PARTIAL and the job fails even when
     // B9 passes. The build job's artifact is both the tarballs to check against the binding (B8) and the hosted rebuild (B9).
-    for (const flag of ['--snapshot .', '--tarballs "$RUNNER_TEMP/release-tarballs"', '--rebuilt "$RUNNER_TEMP/release-tarballs"', '--expect-version "$VERSION"', '--expect-tag alpha', '--expect-commit "$COMMIT"']) assert.ok(verifyRun.includes(flag), `verify runs with ${flag}`);
+    for (const flag of ['--snapshot .', '--tarballs "$RUNNER_TEMP/release-tarballs"', '--rebuilt "$RUNNER_TEMP/release-tarballs"', '--expect-version "$VERSION"', '--expect-commit "$COMMIT"']) assert.ok(verifyRun.includes(flag), `verify runs with ${flag}`);
     assert.doesNotMatch(verifyRun, /--allow-partial/, 'the hosted rebuild is mandatory here: a partial result fails the job');
     assert.match(byId.verify, /\n {8}if: \$\{\{ hashFiles\('release-binding\/binding\.json'\) != '' \}\}\n {8}env:/);
     assert.match(byId.verify, /\n {8}if: \$\{\{ hashFiles\('release-binding\/binding\.json'\) == '' \}\}\n {8}run: echo /);
@@ -158,22 +202,26 @@ describe('GitHub Actions: release.yml', () => {
     assert.ok(publishRun?.includes('--manifest "$RUNNER_TEMP/release-tarballs/release-manifest.json" '), publishRun);
   });
 
-  it('split release: publishing from a release binding is a reviewed switch (A2 rule 10); the private suite ties it to the adopted amendment', async () => {
+  it('split release: publishing from a release binding is a reviewed switch', async () => {
     const { SPLIT_PUBLICATION_ENABLED } = await import('../../scripts/release/release.mjs');
     // Enabled or not, publishing from a binding is refused unless the binding verifies, in every mode: see the
     // split-release tests ("refused in every mode"). Here only its form is pinned; the policy text is not published.
     assert.equal(typeof SPLIT_PUBLICATION_ENABLED, 'boolean');
   });
 
-  it('EBSA-001: no input can supply or skip the authorization, and no workflow sets the release test mode', () => {
+  it('no input can supply or skip the authorization, and no workflow sets the release test mode', () => {
     const on = release.slice(release.indexOf('\non:\n'), release.indexOf('\npermissions:'));
     assert.deepEqual([...on.matchAll(/^ {6}([a-z_]+):$/gm)].map((m) => m[1]), ['version', 'commit', 'confirm']);
     for (const [file, text] of Object.entries(workflows)) assert.doesNotMatch(text, /SQLORBIT_RELEASE_TEST/, `${file} must never enable the release test mode`);
   });
 
-  it('EBSA-001: the publish job checks out full history, so it can verify the candidate before publishing', () => {
+  it('the publish job checks out full history, so it can verify the candidate before publishing', () => {
     assert.match(byId.publish, /\n {10}ref: \$\{\{ inputs\.commit \}\}\n {10}fetch-depth: 0\n/);
     assert.match(byId.preflight, /\n {10}fetch-depth: 0\n/);
+  });
+
+  it('every job that verifies the release binding checks out full history, for the parent and ancestry check (B15)', () => {
+    for (const id of ['preflight', 'verify', 'publish']) assert.match(byId[id], /uses: actions\/checkout@[^\n]+\n {8}with:\n(?: {10}ref: [^\n]+\n)? {10}fetch-depth: 0\n/, id);
   });
 });
 

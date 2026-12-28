@@ -10,7 +10,7 @@ packages/
   dashboard/   @sqlorbit/dashboard  prebuilt static UI (vanilla TS → one JS + one CSS file) and a loader
   http/        @sqlorbit/http       depends on core + dashboard; no framework (node:http request/response)
   pg/          @sqlorbit/pg         depends on core; optional peer: pg
-  mysql2/      @sqlorbit/mysql2     depends on core; optional peer: mysql2 (3.22.0+)
+  mysql2/      @sqlorbit/mysql2     depends on core; optional peer: mysql2 (3.25.0+)
   knex/        @sqlorbit/knex       depends on core; optional peer: knex
   sequelize/   @sqlorbit/sequelize  depends on core; optional peer: sequelize (6.37.8+)
   mikro-orm/   @sqlorbit/mikro-orm  depends on core; optional peer: @mikro-orm/core (6.6.14+, 7.0.14+)
@@ -272,6 +272,17 @@ SQL, which has placeholders, instead of its own interpolated text) and the Knex 
   `prepare`, so a stream (`iterate()`, which it does not record) stays Kysely's.
 - Offers are per SQLOrbit instance: adapters attached to different instances record independently.
 
+### Collection without a dashboard (M4, PRD-05)
+
+Request tracking and the dashboard are separate. `createSQLOrbitHttp()` and `SQLOrbitModule.forRoot()` open a request
+scope for every request whenever SQLOrbit is enabled; the `DashboardHandler` (with its assets, sessions and limiters)
+is created only when the dashboard is served (`dashboard` not false; by default false under `profile: "production"`).
+Without it, no path is reserved and the module registers no controller. The profile and the capture policy are
+resolved in core `resolveOptions()` (one place for every adapter and integration); restricted capture is applied in
+`record()` and `beginRequest()`, so the store never holds what it would withhold, and every reader (`snapshot()`, the
+details APIs, the dashboard) sees the same data. `coverage` (core `coverage.ts`) is derived from the configuration,
+the counters and the collection state.
+
 ## Failure isolation boundary
 
 SQLOrbit must never make an otherwise successful database operation fail. Precisely:
@@ -280,7 +291,7 @@ SQLOrbit must never make an otherwise successful database operation fail. Precis
 |---|---|---|
 | **Setup** (`instrumentPg`, `instrumentMysql2`, `instrumentKnex`, `instrumentSequelize`, `instrumentMikroOrm`, `instrumentPrisma`, `instrumentDrizzle`, `instrumentKysely`, `instrumentDataSource`, `createSQLOrbitHttp`, `SQLOrbitModule.forRoot`) | Validates first and fails **closed at startup** with `SQLOrbitConfigError` (missing or weak auth, an object that is not a pg client or pool or a Knex or Sequelize 6 (>= 6.29.0) instance, mysql2 < 3.20, invalid path, a missing MikroORM engine or logger factory, `@sqlorbit/mikro-orm` and `@sqlorbit/mysql2` together, an object that is not a Prisma driver-adapter factory or already records into that SQLOrbit, a Drizzle database with an unsupported driver, a `withReplicas()` database or a `$client` its driver does not expect, an object that is not a Kysely dialect, a dialect on an unsupported adapter or one already recording into that SQLOrbit), before anything is installed. Nothing is partially installed. Disabled → nothing is installed. | — |
 | **Per query** | The driver call is made exactly once, with the caller's arguments (pg: a callback may be replaced by a wrapper that records and then calls it). Results, errors (the same objects), return values (pg: the same submittable / an equivalent promise) and callback semantics are unchanged. Every SQLOrbit step before and after the call runs in `try/catch`; if inspecting the arguments fails, the call is passed through unrecorded. `record()` never throws. Knex: SQLOrbit only listens to events, so the query itself is never touched; every listener runs in `try/catch`. Sequelize: `run` is called exactly once with the original arguments; its result or the same error is passed on; everything SQLOrbit does before and after is in `try/catch`. MikroORM: the application logger's `logQuery` is called first, with the same argument, and its return value or exception is passed on; recording happens afterwards in `try/catch`, and a factory that throws while wrapping hands back the application's logger. Prisma: the adapter method is called once with Prisma's own argument object; its result or the same error is passed on; attribution, timing and recording run in `try/catch`, and the extension calls Prisma's `query(args)` unchanged. Drizzle: node-postgres and mysql2 as pg and mysql2; better-sqlite3's statement method is called once on the real statement with the caller's arguments, its result or the same error is passed on, and methods returning the statement (`raw()`, `pluck()`, …) return the proxy. Kysely: `executeQuery` / `streamQuery` are called once with Kysely's own arguments (an abort signal included) on the real connection; their result, the same error (also a synchronous throw, rethrown synchronously) and the iterator's own `return()` are passed on. Tested by injecting failures into `record()`, request-context lookup and (Knex) the hand-off, with real databases; and (cross-adapter verification) into the event store, the normalizer and the application logger with pg, Knex and Kysely on one SQLOrbit: results and error codes unchanged, every failure counted in `internalErrors`. A throwing application logger is also guarded (core and `@sqlorbit/http`). | The application's own callback runs outside SQLOrbit's `try/catch`, so its exceptions propagate exactly as without SQLOrbit. CPU and memory used by SQLOrbit are bounded but not zero (see LIMITATIONS.md). |
-| **Request scope** | Opening or finishing a scope never throws into the request; on an internal error the request runs unscoped. | — |
+| **Request scope** | Opening or finishing a scope never throws into the request; on an internal error the request runs unscoped. The continuation runs exactly once, and an exception the application raises from it propagates unchanged. | `@sqlorbit/nestjs` 0.1.0-alpha.1 did not meet this: an internal failure there could answer the request with a 500 or, while finishing, throw from the response's `finish` event. Fixed in M5 (PRD-13). |
 | **Dashboard** | Handler errors become a 500 for that dashboard request only. | — |
 | **Teardown** (`sqlOrbit.close()`, returned dispose functions) | Idempotent, never throws, also when the application logger throws; each teardown step is isolated and logged, and a failing one does not stop the others. Disposing one adapter leaves every other adapter on the same SQLOrbit recording; a driver instrumentation shared by Drizzle and the application stays until both released it. Instance methods are restored when nothing else has wrapped them since; otherwise the wrapper stays and passes everything through. Channel subscriptions and `bindStore` are removed, as are the Knex listeners (instances cloned with `withUserParams()` keep a copy, which does nothing after teardown) and the Sequelize hook. MikroORM loggers already created stay in place and behave exactly as the application logger. Prisma adapters and transactions already created keep their proxy, which passes everything through; nothing is disconnected. better-sqlite3 statements already prepared keep their proxy, which passes everything through; no client or pool is closed. Kysely dialects, drivers and connections keep their proxies, which pass everything through; no Kysely instance is destroyed. | Queries already in flight at teardown may or may not be recorded (at `close()`: not recorded; tested). |
 
@@ -311,6 +322,9 @@ TypeORM QueryRunner.query()
 SQLOrbit.record()  (never throws; internal errors are counted)
    1. disabled?                       → return immediately
    2. sampled out and not slow/failed → count, return (no SQL work done)
+   2a. suspended by the overload guard → count, mark the request, return (M3; no SQL work done)
+   2b. kept only as slow/failed of an unsampled request: take an exceptionalCapture token, or count,
+       mark the request and return (M3; no SQL work done)
    3. normalizeSql()                  → literal-free SQL, fingerprint, statement type
    4. ignoreQueries match?            → count, return
    5. update request counters (queryCount, dbTimeMs, errorCount)
@@ -327,6 +341,19 @@ Dashboard API request (authenticated) ──► analysis on demand over the reta
    endpoints    → per route template: requests, queries/request, DB time, p95, status classes
    timeline + histogram
 ```
+
+Overload guard (M3): `OverloadMonitor` (core `overload.ts`) runs one unreferenced `setInterval` of 1 s and one
+`monitorEventLoopDelay` histogram per SQLOrbit instance, started by the first query or request in the async
+context of the instance's construction (an `AsyncResource`), so it never holds a request's context. It holds the
+instance through a `WeakRef`, built in a static method so that its closures share no scope with closures that
+hold the instance: an instance that is never closed is still collected, and its timer clears itself at the next
+tick. Each tick feeds `OverloadGuard.check()` (a pure state machine with the hysteresis, tested with supplied
+samples and clocks) and `PendingQueries.expire()` (age limit; entries are kept in admission order, so expiry
+stops at the first young one). `close()` stops both. The exceptional budget is a `TokenBucket` with no timer.
+
+Bounded analysis (M3): `analyze()` estimates the build from the counts (`analysisBuildBytes`) and, over
+`maxAnalysisBytes`, binary-searches the newest window that fits, assuming every event a distinct fingerprint and
+request. The snapshot's `analysis` block reports the scope.
 
 ### Why these mechanisms
 
@@ -349,10 +376,19 @@ Dashboard API request (authenticated) ──► analysis on demand over the reta
   captured at `beforeQuery`. Several, all of one request: that request, with TypeORM's `executionTime`
   (`ambiguous`). Several requests: no request (`ambiguous`). A start seen by no attachment of the
   lineage: no request (`unpaired`).
-  Pending lists live in a `WeakMap` keyed by runner and are capped (`maxPendingPerRunner`). Alongside
+  Pending lists live in one per-runner state object (a `WeakMap` keyed by runner, since M5.1 one entry per
+  runner instead of one per structure) and are capped per runner (`maxPendingPerRunner`) and,
+  together with every other adapter's entries, per SQLOrbit instance (`maxPendingQueries`, `PendingQueries`
+  in core): an entry released by either is handled as an evicted one. Since M2 an entry holds no SQL text and
+  no parameter values: a seeded 53-bit hash and the length of the text (`pairingKey`), and a number standing
+  for the parameters object (from a `WeakMap`), which compare exactly as the text and the reference did,
+  barring a hash collision between two different texts of equal length in flight at once. Alongside
   them, each lineage (the successive `instrumentDataSource()` attachments of one SQLOrbit to one
   DataSource, or one subscriber class) counts executions in flight per runner: without parameters, with
-  parameters, and per parameters reference, in `WeakMap`s, until their `afterQuery`. Each attachment also
+  parameters, and per parameters reference, until their `afterQuery`. Since M5.1 the per-reference count
+  is keyed by the parameters object's number rather than the object; the first reference in flight on a
+  runner is held in plain fields, and a `Map` is created only while two or more are in flight on that
+  runner at once. The counts are exactly those of M5. Each attachment also
   counts the executions it saw start; the difference is what it inherited. In a completion's pool:
   - an inherited execution may be the one: not recorded (`discarded`), and one inherited execution is
     counted out, so each costs at most one completion;
@@ -412,7 +448,7 @@ Dashboard API request (authenticated) ──► analysis on demand over the reta
   The last analysis is reused while the store's version (events added, requests finished, reset)
   is unchanged; it is never reused after a change.
 - **Bounded snapshot.** The snapshot API returns the top 1 000 fingerprints by total time (plus
-  those of listed warnings), the top 500 warnings and endpoints, and a 400-character SQL preview per
+  those of listed warnings), the top 500 warnings and endpoints, and an SQL preview (400 characters, plus "…" if cut) per
   list row, with `omitted` counts. Summary counts cover everything retained; full SQL, evidence and
   executions come from the details endpoints. This keeps the worst case (5 000 distinct
   2 000-character statements) at about 1.7 MB instead of 16.6 MB per poll.
@@ -424,5 +460,11 @@ Dashboard API request (authenticated) ──► analysis on demand over the reta
 | Query event | id, start time, duration, fingerprint ref, engine, success, classified error (redacted), slow flag, parameter **count**, keyed parameter hash (SELECT only, internal), request ref, offset in request | `maxEvents` (default 5 000) |
 | Fingerprint entry | normalized SQL (truncated), statement type | ≤ retained events, ref-counted |
 | Request record | id, method, normalized path, route template, timings, status, counters | `maxRequests` (default 2 000) |
+
+All three also count against `maxRetainedBytes` (M2): fixed per-object estimates plus 2 bytes per character of
+retained text, each shared fingerprint entry and request record counted once (`RETAINED_BYTE_ESTIMATES` in
+`store/event-store.ts`). Over the budget the oldest event or request record, by start time, is removed and
+counted. A fingerprint entry is inserted with its first event, so a recording that fails earlier leaves none.
+Accounted bytes estimate the store's own data; they are not a measurement of the heap or of process memory.
 
 Never stored: raw SQL, parameter values, query results, request bodies, headers, cookies, query strings.

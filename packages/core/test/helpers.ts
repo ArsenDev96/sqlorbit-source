@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { DashboardHandler, SQLOrbit, type DashboardRequest, type DashboardRoute, type SQLOrbitOptions, type RequestContext } from '@sqlorbit/core';
+import { pagingClause } from '../src/analysis/paging';
+import { isLiteral, parameterSet } from '../src/params';
+import { normalizeForRecording } from '../src/sql/normalize';
+
+/** The statement and parameters without the paging clause, as copies: what the assertions compare. The product makes no copies (see pagingClause). */
+export function withoutPaging(sql: string, parameters: unknown): { sql: string; parameters: unknown } | undefined {
+  const clause = pagingClause(sql, parameterSet(parameters), normalizeForRecording(sql, { dialect: 'sqlite' }).bindings);
+  if (!clause) return undefined;
+  if (Array.isArray(parameters)) {
+    // Numbers written in the clause: its entries go only if they equal them.
+    const goes = !clause.literals || [...clause.held].every((i, n) => isLiteral(parameters[i as number], clause.literals![n]!));
+    return { sql: clause.sql, parameters: parameters.filter((_, i) => !goes || !clause.held.has(i)) };
+  }
+  if (parameters === null || typeof parameters !== 'object') return { sql: clause.sql, parameters };
+  return { sql: clause.sql, parameters: Object.fromEntries(Object.entries(parameters).filter(([k]) => !clause.held.has(k))) };
+}
 
 export const silentLogger = { warn: () => undefined, error: () => undefined };
 

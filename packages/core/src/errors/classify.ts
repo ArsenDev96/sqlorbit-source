@@ -1,4 +1,5 @@
-import { errorFamilyForEngine } from '../sql/normalize';
+import { types } from 'node:util';
+import { errorFamilyForEngine, forgetLastMatch } from '../sql/normalize';
 import type { ErrorCategory, QueryErrorInfo, SqlDialect } from '../types';
 
 /**
@@ -64,7 +65,7 @@ function nodeCategory(code: string): ErrorCategory | undefined {
 
 export const mysqlErrorClassifier: ErrorClassifier = {
   classify(code, errno) {
-    if (errno !== undefined && MYSQL_ERRNO[errno]) return MYSQL_ERRNO[errno];
+    if (errno !== undefined && Object.hasOwn(MYSQL_ERRNO, errno)) return MYSQL_ERRNO[errno];
     if (code && nodeCategory(code)) return nodeCategory(code);
     if (code?.startsWith('ER_PARSE')) return 'syntax';
     if (code?.includes('ACCESS_DENIED')) return 'permission';
@@ -132,11 +133,18 @@ export const sqliteErrorClassifier: ErrorClassifier = {
 export const ERROR_CATEGORIES: readonly ErrorCategory[] = Object.freeze([
   'syntax', 'missing-object', 'constraint', 'data', 'lock', 'timeout', 'permission', 'connection', 'unknown',
 ] as const);
-const CATEGORY_SET: ReadonlySet<string> = new Set(ERROR_CATEGORIES);
+
+/**
+ * Known texts, each with the string of this file that stands for it. What is stored is always that one, never the equal string that came from outside: V8 can
+ * keep a string as a part of a longer one, and a driver or an application may have cut it out of a text that holds the statement (SC-2).
+ */
+export const canonical = <T extends string>(texts: Iterable<T>): ReadonlyMap<string, T> => new Map(Array.from(texts, (t) => [t, t]));
+
+const CATEGORIES = canonical(ERROR_CATEGORIES);
 
 /** Whether `value` is one of the fixed error categories (an own, exact string; never inherited or coerced). */
 export function isErrorCategory(value: unknown): value is ErrorCategory {
-  return typeof value === 'string' && CATEGORY_SET.has(value);
+  return typeof value === 'string' && CATEGORIES.has(value);
 }
 
 /**
@@ -187,7 +195,7 @@ function classifyWith(classifier: ErrorClassifier | undefined, code: string | un
   } catch {
     return undefined;
   }
-  return isErrorCategory(answer) ? answer : undefined;
+  return typeof answer === 'string' ? CATEGORIES.get(answer) : undefined;
 }
 
 /**
@@ -324,7 +332,7 @@ const MYSQL_NAMES: Readonly<Record<number, readonly string[]>> = {
  * Standard SQLSTATE values: PostgreSQL's error codes (Appendix A, PostgreSQL 17) and those MySQL/MariaDB report.
  * A value an application invents for RAISE or SIGNAL is not in it.
  */
-const SQLSTATES: ReadonlySet<string> = new Set(
+const SQLSTATES = canonical(
   (
     // PostgreSQL
     '00000 01000 0100C 01008 01003 01007 01006 01004 01P01 02000 02001 03000 08000 08003 08006 08001 08004 08007 08P01 ' +
@@ -348,28 +356,30 @@ const SQLSTATES: ReadonlySet<string> = new Set(
   ).split(' '),
 );
 
-/** Codes that are no SQLSTATE, SQLite or MySQL name: Node.js network codes and node:sqlite's code. */
-const OTHER_CODES: ReadonlySet<string> = new Set([...Object.keys(NODE_CODES), 'ERR_SQLITE_ERROR']);
+/** Every code that is kept: Node.js network codes, node:sqlite's code, SQLSTATE values, and the names of MySQL, MariaDB and SQLite. */
+const CODES = canonical([...Object.keys(NODE_CODES), 'ERR_SQLITE_ERROR', ...SQLSTATES.keys(), ...Object.values(MYSQL_NAMES).flat(), ...SQLITE_PRIMARY.keys(), ...SQLITE_EXTENDED]);
 
-const MYSQL_CODE_NAMES: ReadonlySet<string> = new Set(Object.values(MYSQL_NAMES).flat());
-
-/** `code` when it is a known value; an unknown SQLite extended code becomes its primary code. */
+/** The known code equal to `code`; for an unknown SQLite extended code, its primary code. */
 function knownCode(code: string | undefined): string | undefined {
   if (code === undefined) return undefined;
-  if (OTHER_CODES.has(code) || SQLSTATES.has(code) || MYSQL_CODE_NAMES.has(code) || SQLITE_PRIMARY.has(code) || SQLITE_EXTENDED.has(code)) return code;
-  if (code.startsWith('SQLITE_')) {
-    const primary = code.split('_', 2).join('_');
-    if (SQLITE_PRIMARY.has(primary)) return primary;
-  }
-  return undefined;
+  return CODES.get(code) ?? (code.startsWith('SQLITE_') ? CODES.get(code.split('_', 2).join('_')) : undefined);
 }
 
-function pick(obj: Record<string, unknown>, key: string): unknown {
-  try {
-    return obj[key];
-  } catch {
-    return undefined;
+/** An error's class and those it extends. No supported driver comes near it. */
+const MAX_PROTOTYPES = 8;
+
+/**
+ * A property of the error or of its classes, taken only if it is plain data. Observing a failed statement must not run code of the application, so a getter
+ * is not run and a proxy not asked: the field then counts as missing. The supported drivers set these fields as data.
+ */
+function pick(error: object, key: string): unknown {
+  let at: object | null = error;
+  for (let i = 0; at !== null && i < MAX_PROTOTYPES && !types.isProxy(at); i++) {
+    const own = Object.getOwnPropertyDescriptor(at, key);
+    if (own !== undefined) return Object.hasOwn(own, 'value') ? own.value : undefined;
+    at = Object.getPrototypeOf(at) as object | null;
   }
+  return undefined;
 }
 
 /**
@@ -387,20 +397,23 @@ export function classifyError(error: unknown, engine: string): QueryErrorInfo {
   } catch {
     // Nothing of the error is trusted; the event is still recorded as failed (F-5).
     return { category: 'unknown', message: CATEGORY_MESSAGES.unknown };
+  } finally {
+    // The rules above match RegExps against text of the error, and a custom classifier can as well (PRD-07).
+    forgetLastMatch();
   }
 }
 
 function classifyUnsafe(error: unknown, engine: string): QueryErrorInfo {
   let e: unknown = error;
   for (let depth = 0; depth < 3 && e && typeof e === 'object'; depth++) {
-    const inner = pick(e as Record<string, unknown>, 'driverError') ?? undefined;
+    const inner = pick(e, 'driverError') ?? undefined;
     if (inner && typeof inner === 'object') {
       e = inner;
       continue;
     }
     break;
   }
-  const obj = e && typeof e === 'object' ? (e as Record<string, unknown>) : {};
+  const obj = e && typeof e === 'object' ? e : {};
   const rawCode = pick(obj, 'code');
   const rawErrno = pick(obj, 'errno');
   const code = typeof rawCode === 'string' ? rawCode.slice(0, 64) : undefined;
@@ -418,5 +431,5 @@ function classifyUnsafe(error: unknown, engine: string): QueryErrorInfo {
     : mysqlFamily ? (Object.hasOwn(MYSQL_NAMES, errno) ? errno : undefined)
     : classifier === sqliteErrorClassifier ? (SQLITE_PRIMARY_NUMBERS.has(errno) ? errno : undefined)
     : undefined;
-  return { category, code: knownCode(code), errno: knownErrno, sqlState: sqlState !== undefined && SQLSTATES.has(sqlState) ? sqlState : undefined, message };
+  return { category, code: knownCode(code), errno: knownErrno, sqlState: sqlState === undefined ? undefined : SQLSTATES.get(sqlState), message };
 }

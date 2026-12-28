@@ -14,8 +14,8 @@
   "dependencies": {
     "@mikro-orm/core": "^7.0.14",
     "@mikro-orm/postgresql": "^7.0.14",
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/http": "0.1.0-alpha.1",
-    "@sqlorbit/mikro-orm": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/http": "0.1.0-alpha.2",
+    "@sqlorbit/mikro-orm": "0.1.0-alpha.2"
   }
 }

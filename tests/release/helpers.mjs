@@ -268,11 +268,18 @@ export function trufflehogRaw(files, { findings = [], skipped = [], exitCode = f
 /**
  * A scanner runtime for privacy.mjs runPrivacyGate. Each of `gitleaks` and `trufflehog` is a function
  * ({ label, files }) => raw (default: a clean run), or { missing: 'why' } for a scanner that is not there.
+ *
+ * `pinned` (a SCANNER_PINS-shaped object) makes the stand-ins report the docker runtime and the pinned image identity
+ * instead of the 'fixture' runtime. TEST FIXTURE: they still run no real scanner. The gate, and a binding, can check
+ * only what a report says ran (R2-01); this is how the split-release tests get a report that makes the claim.
  */
-export function fakeScanners({ gitleaks, trufflehog } = {}) {
+export function fakeScanners({ gitleaks, trufflehog, pinned = null } = {}) {
+  const identity = (name, version) => (pinned
+    ? { runtime: 'docker', version: pinned[name].image.split(':').pop(), image: pinned[name].image, imageId: pinned[name].imageId }
+    : { runtime: 'fixture', version });
   const one = (name, behaviour, clean) => {
-    if (behaviour && typeof behaviour === 'object') return { identity: () => ({ runtime: 'fixture', version: 'fixture' }), missing: () => behaviour.missing, prefix: '/scan/', run: () => { throw new Error('a missing scanner must not run'); } };
-    return { identity: () => ({ runtime: 'fixture', version: `${name}-fixture` }), missing: () => null, prefix: '/scan/', run: (dir, out, t) => (behaviour ?? clean)(t) };
+    if (behaviour && typeof behaviour === 'object') return { identity: () => identity(name, 'fixture'), missing: () => behaviour.missing, prefix: '/scan/', run: () => { throw new Error('a missing scanner must not run'); } };
+    return { identity: () => identity(name, `${name}-fixture`), missing: () => null, prefix: '/scan/', run: (dir, out, t) => (behaviour ?? clean)(t) };
   };
   return {
     gitleaks: one('gitleaks', gitleaks, (t) => gitleaksRaw(t.files)),

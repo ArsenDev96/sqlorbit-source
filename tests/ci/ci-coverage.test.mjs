@@ -44,7 +44,9 @@ describe('CI coverage', () => {
     const images = [...job.matchAll(/^ +- mysql: '(8\.\d)'\n +image: (mysql@sha256:[0-9a-f]{64})$/gm)].map((m) => [m[1], m[2]]);
     assert.deepEqual(images.map(([v]) => v), ['8.0', '8.4'], 'one job per MySQL version, each image pinned by digest');
     assert.match(job, /\n +run: npm run test:integration:mysql\n +env:\n +SO_TEST_DB_IMAGE: \$\{\{ matrix\.image \}\}\n/);
-    assert.doesNotMatch(job, /continue-on-error|if:/);
+    // The one condition every job has: no paid minutes in a private repository (release-workflow.test.mjs).
+    const rest = job.replace("    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}\n", '');
+    assert.doesNotMatch(rest, /continue-on-error|if:/);
   });
 
   it('runs the live encoding and sql_mode tests on all four servers: neither is reached by the integration run alone', () => {

@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSQLOrbit, SQLOrbit } from '@sqlorbit/core';
+import { SQLOrbit as SourceSQLOrbit } from '../src';
+import { onReset } from '../src/collector';
 import { makeLens, record } from './helpers';
 
 describe('SQLOrbit lifecycle', () => {
@@ -90,5 +92,61 @@ describe('SQLOrbit lifecycle', () => {
     assert.equal(b.store.getEvents()[0]?.request, undefined, "b does not see a's request scope");
     a.close();
     assert.ok(record(b, 'SELECT 2'), 'closing one instance does not affect another');
+  });
+});
+
+/**
+ * PRD-17 (production readiness audit, milestone M1): reset() cleared the store but left the analysis the dashboard reuses, and every
+ * dashboard handler's cached snapshot body, holding the discarded data until the next snapshot or close() (heap evidence in
+ * retention.test.ts). Reset semantics are otherwise unchanged.
+ */
+describe('PRD-17: reset()', () => {
+  it('works on an empty store, repeatedly, and after close()', () => {
+    const lens = makeLens();
+    lens.reset();
+    lens.reset();
+    assert.equal(lens.store.eventCount, 0);
+    record(lens, 'SELECT 1');
+    lens.close();
+    assert.doesNotThrow(() => lens.reset());
+    assert.equal(lens.store.eventCount, 0);
+  });
+
+  it('discards events, requests, fingerprints and counters; recording, learned route words and open requests continue', () => {
+    const lens = makeLens();
+    lens.context.learnRoute('/notifications/:id');
+    const done = lens.beginRequest('GET', '/notifications/1');
+    lens.context.run(done, () => record(lens, 'SELECT * FROM notification WHERE id = ?', { params: [1] }));
+    lens.endRequest(done, 200, '/notifications/:id');
+    assert.equal(lens.snapshot().fingerprints.length, 1, 'analysis built and cached');
+    const open = lens.beginRequest('GET', '/notifications/2');
+    lens.reset();
+    lens.reset();
+    assert.deepEqual([lens.store.eventCount, lens.store.requestCount, lens.store.fingerprintCount, lens.store.counters.captured], [0, 0, 0, 0]);
+    const empty = lens.snapshot();
+    assert.deepEqual([empty.fingerprints.length, empty.endpoints.length, empty.window.retainedEvents], [0, 0, 0]);
+    lens.context.run(open, () => record(lens, 'SELECT * FROM notification WHERE id = ?', { params: [2] }));
+    lens.endRequest(open, 200, undefined);
+    assert.equal(lens.store.eventCount, 1);
+    assert.equal(lens.store.getRequests()[0]?.path, '/notifications/…', 'the learned route word is kept');
+    assert.equal(lens.snapshot().fingerprints[0]?.count, 1);
+  });
+
+  it('a reset hook that throws is logged with fixed text; the reset and the other hooks still run', () => {
+    const errors: string[] = [];
+    const lens = new SourceSQLOrbit({ enabled: true }, { warn: () => undefined, error: (m: string) => errors.push(m) }, { NODE_ENV: 'test' });
+    let ran = 0;
+    onReset(lens, () => {
+      throw new Error('fixture-secret-text');
+    });
+    const off = onReset(lens, () => void ran++);
+    lens.record({ sql: 'SELECT 1', parameters: [], durationMs: 1, startedAt: Date.now(), engine: 'postgres', source: 'test' });
+    assert.doesNotThrow(() => lens.reset());
+    assert.equal(lens.store.eventCount, 0);
+    assert.equal(ran, 1);
+    assert.deepEqual(errors, ['reset hook failed (Error)']);
+    off();
+    lens.reset();
+    assert.equal(ran, 1, 'an unregistered hook no longer runs');
   });
 });

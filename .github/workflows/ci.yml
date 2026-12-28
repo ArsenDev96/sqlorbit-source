@@ -1,6 +1,11 @@
 # Continuous integration. Read-only: builds and tests, never publishes. Third-party actions are
 # pinned to commit SHAs and checkouts keep no token (tests/ci/release-workflow.test.mjs).
 #
+# When it runs: once per release, on the exact public commit, pushed to a `candidate/<version>` branch of the public
+# repository before main moves to it. Main then moves to the same commit, so the run counts for it and is not repeated.
+# Also for pull requests of the public repository, and by hand. In a private repository, where hosted minutes cost money,
+# every job is skipped unless the workflow is started by hand.
+#
 # Linux runs every suite (GitHub's Ubuntu runners have Docker for the
 # disposable MariaDB and PostgreSQL containers; SQLite runs in-process).
 # GitHub's Windows runners cannot run Linux containers, so Windows CI covers
@@ -26,7 +31,9 @@ name: CI
 
 on:
   push:
+    branches: ['candidate/**']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,6 +45,7 @@ concurrency:
 jobs:
   linux:
     name: Linux · Node ${{ matrix.node }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -97,6 +105,7 @@ jobs:
 
   standalone:
     name: Standalone installs · Node ${{ matrix.node }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -131,6 +140,7 @@ jobs:
 
   compat:
     name: Compat · ${{ matrix.group }} · Node ${{ matrix.node }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -176,6 +186,7 @@ jobs:
 
   encoding:
     name: Encoding · MariaDB and MySQL
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -191,6 +202,7 @@ jobs:
 
   mysql:
     name: Integration · MySQL ${{ matrix.mysql }}
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -220,9 +232,9 @@ jobs:
 
   windows:
     name: Windows · Node 22
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: windows-2022
-    # tests/release/ebsa.test.mjs alone takes about 27 minutes on Windows (measured 2026-11-13: 155 tests, 52 287
-    # git subprocesses at about 28 ms each, 99% of its time); on Linux the whole unit run takes about 5 minutes.
+    # The release tests are the longest here: almost all their time is the start of git processes.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

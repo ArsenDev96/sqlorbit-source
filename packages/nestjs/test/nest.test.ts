@@ -80,14 +80,14 @@ describe('NestJS module: request correlation', () => {
   });
 
   it('keeps tokens in unmatched paths out of the dashboard API (audit SEC-06)', async () => {
-    // Nest 11 on Express 5 reports its catch-all 404 route ("/{*path}") as the template; requests ended
-    // before routing fall back to normalizePath(), covered in core's http and context tests.
+    // Nest 11 on Express 5 reports its catch-all 404 route ("/{*path}") as the template, Nest 10 on Express 4 its
+    // "/*" (M5.2); requests ended before routing fall back to normalizePath(), covered in core's http and context tests.
     const token = 'kXqTzwPLmNvRbYsDfGhJ';
     assert.equal((await fetch(`${ctx.url}/reset-password/${token}`)).status, 404);
     await delay(10);
     const body = await (await fetch(`${ctx.url}/__sqlorbit/api/snapshot`, { headers: { authorization: `Bearer ${TOKEN}` } })).text();
     assert.ok(!body.includes(token));
-    assert.ok(body.includes('GET /{*path}') || body.includes('GET /reset-password/…'));
+    assert.ok(body.includes('GET /{*path}') || body.includes('GET /*"') || body.includes('GET /reset-password/…'));
   });
 
   it('does not record the dashboard’s own traffic', async () => {

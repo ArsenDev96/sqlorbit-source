@@ -4,7 +4,7 @@
  * disposable registry on 127.0.0.1 with an isolated npm configuration. No request reaches npmjs.org.
  *
  * The script's own checkout decides its path. A commit that carries release-binding/binding.json is the public
- * release repository of a split release (EBSA-001 section 7a): there `publish --execute` verifies that owner-signed
+ * release repository of a split release (scripts/release/snapshot.mjs): there `publish --execute` verifies that owner-signed
  * binding before anything else, in every mode, test mode included (release.mjs; A2 rules 7 and 10). The refusals and
  * fixture publications below test the single-repository path, so in such a checkout they run the same committed
  * scripts from a disposable clone of HEAD with the binding removed, and the real checkout's binding refusal is asserted
@@ -30,16 +30,25 @@ after(() => rmSync(workDir, { recursive: true, force: true }));
 
 /** A checkout the release script runs from: its directory, its script and its HEAD. */
 const checkoutOf = (dir) => ({ dir, script: join(dir, 'scripts', 'release', 'release.mjs'), head: execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() });
-const real = checkoutOf(repo);
+/**
+ * Git is read on first use, never while this file loads: a checkout without Git metadata then fails the test that names
+ * it and every test that needs a commit, instead of aborting the file and hiding all of them (E3-05, R2-05).
+ */
+const once = (read) => {
+  let value;
+  return () => (value ??= read());
+};
+const real = once(() => checkoutOf(repo));
 /** Whether HEAD carries the release binding, as release.mjs decides it: from the commit, not the working tree. */
-const carriesBinding = (() => {
+const carriesBinding = once(() => {
+  real(); // missing Git metadata is a failure here, never read as "no binding"
   try {
     execFileSync('git', ['-C', repo, 'cat-file', '-e', `HEAD:${BINDING_PATH}`], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
   }
-})();
+});
 /** A disposable clone of HEAD whose one new commit removes the binding; Git isolated from the user's configuration. */
 function bindingFreeClone() {
   const dir = join(workDir, 'single-repository');
@@ -56,7 +65,7 @@ function bindingFreeClone() {
   return dir;
 }
 /** Where the single-repository path is tested: the real checkout, or a binding-free clone of it. */
-const single = carriesBinding ? checkoutOf(bindingFreeClone()) : real;
+const single = once(() => (carriesBinding() ? checkoutOf(bindingFreeClone()) : real()));
 
 /** The environment of a run outside GitHub Actions, without any npm or OIDC credentials. */
 const plainEnv = () => {
@@ -75,30 +84,36 @@ const run = (checkout, args, env) =>
   });
 const publishArgs = (checkout, fixture, extra = []) => ['publish', '--manifest', fixture.manifestPath, '--manifest-sha256', fixture.manifestSha256, '--version', VERSION, '--tag', 'alpha', '--commit', checkout.head, ...extra];
 
+describe('the checkout under test', () => {
+  it('has Git metadata: HEAD names a commit', () => {
+    assert.match(real().head, /^[0-9a-f]{40}$/);
+  });
+});
+
 describe('refusals', () => {
-  const fixture = fixtureRelease(repo, join(workDir, 'refusals'), { version: VERSION, commit: single.head });
+  const refusals = once(() => fixtureRelease(repo, join(workDir, 'refusals'), { version: VERSION, commit: single().head }));
 
   // Step 284: the test '--execute outside GitHub Actions, without OIDC, from a private repository: refused' asserts the
-  // full EBSA-001 check's own refusal, so it runs where that check is: tests/release/cli.private.test.mjs. This one runs
+  // full authorization check's own refusal, so it runs where that check is: tests/release/cli.private.test.mjs. This one runs
   // in every checkout and names the refusal each one must give.
-  it('--execute outside GitHub Actions, without OIDC: refused, and EBSA-001 refuses whether or not the checkout holds the full check', async () => {
-    const r = await run(single, publishArgs(single, fixture, ['--execute']), plainEnv());
+  it('--execute outside GitHub Actions, without OIDC: refused, and the authorization check refuses whether or not the checkout holds it', async () => {
+    const r = await run(single(), publishArgs(single(), refusals(), ['--execute']), plainEnv());
     assert.equal(r.status, 1);
     assert.match(r.out, /not-authorized: publishing refused: GitHub Actions; an OIDC token \(id-token: write\); a public repository/);
     // The private repository: the check runs and refuses without the owner's keys (plainEnv drops SQLORBIT_*). The public
     // snapshot: the check is not there (Step 283, O-4), and its absence refuses; nothing passes by default.
-    if (existsSync(join(single.dir, 'scripts', 'release', 'ebsa.mjs'))) assert.match(r.out, /EBSA-001: the owner's signing keys are not configured/);
-    else assert.match(r.out, /EBSA-001: the full authorization check is not available in this checkout \(ERR_MODULE_NOT_FOUND\); nothing can be authorized here/);
+    if (existsSync(join(single().dir, 'scripts', 'release', 'authorization.private.mjs'))) assert.match(r.out, /release policy: the owner's signing keys are not configured/);
+    else assert.match(r.out, /release policy: the full authorization check is not available in this checkout \(ERR_MODULE_NOT_FOUND\); nothing can be authorized here/);
   });
 
   // The public release repository: from this checkout, the same command is refused first by the verification of the
   // owner-signed binding it carries (B1: plainEnv drops SQLORBIT_EBSA_OWNER_SIGNERS), test mode included, before any
   // registry is chosen or contacted. In the private repository no commit carries a binding, and the test above ran here.
   it('--execute in a checkout that carries a release binding: refused by the binding verification first, in every mode', async () => {
-    if (!carriesBinding) return assert.equal(single, real);
-    const own = fixtureRelease(repo, join(workDir, 'own'), { version: VERSION, commit: real.head });
+    if (!carriesBinding()) return assert.equal(single(), real());
+    const own = fixtureRelease(repo, join(workDir, 'own'), { version: VERSION, commit: real().head });
     for (const env of [plainEnv(), { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' }]) {
-      const r = await run(real, publishArgs(real, own, ['--execute', '--registry', 'https://registry.npmjs.org/']), env);
+      const r = await run(real(), publishArgs(real(), own, ['--execute', '--registry', 'https://registry.npmjs.org/']), env);
       assert.equal(r.status, 1);
       assert.match(r.out, /release publish: not-authorized: publishing refused: [^\n]*release binding B1: [^\n]*no allowed signers configured/);
       assert.doesNotMatch(r.out, /release publish: registry:/);
@@ -106,34 +121,34 @@ describe('refusals', () => {
   });
 
   it('only npm\'s registry, or a loopback registry in test mode', async () => {
-    let r = await run(single, publishArgs(single, fixture, ['--registry', 'http://127.0.0.1:9/']), plainEnv());
+    let r = await run(single(), publishArgs(single(), refusals(), ['--registry', 'http://127.0.0.1:9/']), plainEnv());
     assert.match(r.out, /registry: only https:\/\/registry\.npmjs\.org\/ is allowed/);
-    r = await run(single, publishArgs(single, fixture, ['--registry', 'https://registry.npmjs.org/', '--execute']), { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
+    r = await run(single(), publishArgs(single(), refusals(), ['--registry', 'https://registry.npmjs.org/', '--execute']), { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
     assert.match(r.out, /registry: test mode only allows a loopback registry/);
-    r = await run(single, publishArgs(single, fixture, ['--registry', 'https://registry.example.com/']), { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
+    r = await run(single(), publishArgs(single(), refusals(), ['--registry', 'https://registry.example.com/']), { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
     assert.equal(r.status, 1);
   });
 
   it('a release manifest that differs from the build job\'s digest: refused', async () => {
-    const args = publishArgs(single, fixture, ['--registry', 'http://127.0.0.1:9/']);
+    const args = publishArgs(single(), refusals(), ['--registry', 'http://127.0.0.1:9/']);
     args[args.indexOf('--manifest-sha256') + 1] = '0'.repeat(64);
-    const r = await run(single, args, { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
+    const r = await run(single(), args, { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
     assert.match(r.out, /does not match the digest the build job reported/);
   });
 
   it('a tarball changed after the build: refused', async () => {
-    const copy = fixtureRelease(repo, join(workDir, 'changed'), { version: VERSION, commit: single.head });
+    const copy = fixtureRelease(repo, join(workDir, 'changed'), { version: VERSION, commit: single().head });
     const manifest = JSON.parse(readFileSync(copy.manifestPath, 'utf8'));
     writeFileSync(join(dirname(copy.manifestPath), manifest.packages[3].file), 'not the built tarball');
-    const r = await run(single, ['publish', '--manifest', copy.manifestPath, '--version', VERSION, '--tag', 'alpha', '--commit', single.head, '--registry', 'http://127.0.0.1:9/'], { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
+    const r = await run(single(), ['publish', '--manifest', copy.manifestPath, '--version', VERSION, '--tag', 'alpha', '--commit', single().head, '--registry', 'http://127.0.0.1:9/'], { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
     assert.match(r.out, /does not match its recorded sha256/);
   });
 
   it('latest, a release version or another commit: refused', async () => {
-    for (const [flag, value, message] of [['--tag', 'latest', /dist-tag latest is not "alpha"/], ['--version', '0.1.0', /not X\.Y\.Z-alpha\.N/], ['--commit', 'f'.repeat(40), /built from/]]) {
-      const args = publishArgs(single, fixture, ['--registry', 'http://127.0.0.1:9/']);
+    for (const [flag, value, message] of [['--tag', 'latest', /dist-tag latest is not "alpha"/], ['--version', '0.1.0', /dist-tag alpha is not "latest"/], ['--commit', 'f'.repeat(40), /built from/]]) {
+      const args = publishArgs(single(), refusals(), ['--registry', 'http://127.0.0.1:9/']);
       args[args.indexOf(flag) + 1] = value;
-      assert.match((await run(single, args, { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' })).out, message);
+      assert.match((await run(single(), args, { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' })).out, message);
     }
   });
 });
@@ -143,7 +158,7 @@ describe('the real workspace packages', () => {
     const state = releaseState(repo);
     assert.deepEqual(state.problems, []);
     const out = join(workDir, 'real');
-    const packed = await run(real, ['pack', '--out', out, '--commit', real.head], plainEnv());
+    const packed = await run(real(), ['pack', '--out', out, '--commit', real().head], plainEnv());
     assert.equal(packed.status, 0, packed.out);
     const manifest = JSON.parse(readFileSync(join(out, 'release-manifest.json'), 'utf8'));
     assert.deepEqual(manifest.packages.map((p) => p.name), publishOrder(describePackages(loadWorkspace(repo))));
@@ -154,7 +169,7 @@ describe('the real workspace packages', () => {
     // in the release commit the dry run completes. Either way nothing is sent.
     const mock = await startMockRegistry({ token: TOKEN });
     try {
-      const r = await run(real, ['publish', '--manifest', join(out, 'release-manifest.json'), '--manifest-sha256', digest, '--version', state.version, '--tag', 'alpha', '--commit', real.head, '--registry', mock.base], { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
+      const r = await run(real(), ['publish', '--manifest', join(out, 'release-manifest.json'), '--manifest-sha256', digest, '--version', state.version, '--tag', 'alpha', '--commit', real().head, '--registry', mock.base], { ...plainEnv(), SQLORBIT_RELEASE_TEST: '1' });
       if (state.phase === 'preparation') {
         assert.equal(r.status, 1);
         assert.match(r.out, /@sqlorbit\/core: private-package/);
@@ -172,11 +187,11 @@ describe('the real workspace packages', () => {
 });
 
 describe('the npm CLI against the disposable registry', () => {
-  const publishWithNpm = (mock, fixture, dir) => run(single, publishArgs(single, fixture, ['--registry', mock.base, '--execute', '--report', join(dir, 'report.json')]), isolatedNpmEnv(dir, mock, TOKEN));
+  const publishWithNpm = (mock, fixture, dir) => run(single(), publishArgs(single(), fixture, ['--registry', mock.base, '--execute', '--report', join(dir, 'report.json')]), isolatedNpmEnv(dir, mock, TOKEN));
 
   it('publishes 13 fixture packages under alpha in order; a rerun publishes nothing', async () => {
     const dir = join(workDir, 'npm-full');
-    const fixture = fixtureRelease(repo, dir, { version: VERSION, commit: single.head });
+    const fixture = fixtureRelease(repo, dir, { version: VERSION, commit: single().head });
     const mock = await startMockRegistry({ token: TOKEN });
     try {
       const first = await publishWithNpm(mock, fixture, dir);
@@ -202,7 +217,7 @@ describe('the npm CLI against the disposable registry', () => {
 
   it('an interrupted release stops before the failing package\'s dependents and completes on a rerun', async () => {
     const dir = join(workDir, 'npm-partial');
-    const fixture = fixtureRelease(repo, dir, { version: VERSION, commit: single.head });
+    const fixture = fixtureRelease(repo, dir, { version: VERSION, commit: single().head });
     const mock = await startMockRegistry({ token: TOKEN });
     const pg = `${FIXTURE_SCOPE}/pg`;
     mock.inject('PUT', pg, 'status', { times: 99, status: 503 });

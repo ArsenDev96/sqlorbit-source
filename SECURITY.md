@@ -7,17 +7,242 @@ the release criteria, REMEDIATION.md and the SRC-01 reports) are not published (
 
 > SQLOrbit undergoes automated security testing, database integration testing and AI-assisted adversarial review. Its initial release has not received an independent human security audit.
 >
-> Status: pre-release (0.1.0-alpha). It has not had an independent security review. Do not
+> Status: experimental alpha. This text is for `0.1.0-alpha.2`.
+> SQLOrbit has not had an independent security review. Do not
 > enable it on production systems or systems with real personal data unless you have reviewed
 > this document and the code yourself.
 
-**Not verified for 0.1.0-alpha.1.**
-- The AI-assisted assessment did not read every file changed since the previous assessed version. Changed code it did not read was covered by automated tests only.
-- The threat model's latest corrections were reviewed by the owner, not re-checked by the assessment.
+**Not verified for 0.1.0-alpha.2.**
+- No human outside the project re-tested the SRC-01 fixes, confirmed K-1's removal or verified the dashboard's lockout
+  conditions (SA-02) for this release. The release policy assigns those checks to a separate-context AI-assisted
+  assessment, and a version is not released while such an assessment is missing, failed or inconclusive for what changed.
+  The assessments of earlier candidates for this version ended INCONCLUSIVE and are not used as a pass. SA-02's checks from
+  a second machine and behind a real nginx are not performed.
+- **SQL confidentiality on MariaDB and MySQL is assessed for a narrow scope only:** utf8mb4 connections to four server
+  versions, through one driver version. The wider claim was not established. For any other connection to these servers, use
+  `capture: "restricted"`: see [SQL confidentiality: protections and assurance](#sql-confidentiality-protections-and-assurance).
+- No heap-snapshot test runs through the NestJS middleware: see "Memory is the trust boundary".
 - K-1: see "What is stored, and redaction".
-- swe7 connections: see "MariaDB and MySQL: no reading depends on an encoding".
+- swe7 connections, and DEL directly after `--`: see "MariaDB and MySQL: the connection's character set is not used".
 - The dashboard's network-exposure conditions: see "Availability trade-off of that policy (SA-02)".
 - Retired development values: see "Retired development values".
+
+## Correction of statements made for 0.1.0-alpha.1
+
+This document, as published with 0.1.0-alpha.1, made two statements that were not true
+of the process's memory. They are withdrawn.
+
+1. **"Retained events do not keep raw SQL text reachable (checked with a heap snapshot in the unit tests)."** The SQL
+   that SQLOrbit stored was a separate string, but in 0.1.0-alpha.1 raw statement text could stay reachable in the
+   process after the application had dropped it:
+   - the last raw MariaDB or MySQL statement containing a non-ASCII character, the last paged `SELECT` with literals,
+     and on Node.js 22 some MySQL `SET` statements, kept as the subject of the process-wide RegExp legacy statics
+     until the next regular-expression match anywhere in the process;
+   - with `@sqlorbit/typeorm`, the raw SQL text **and the parameter array, with its values,** of each query that had
+     started, until the query completed, its entry was released or SQLOrbit was detached. A query whose completion
+     never reached SQLOrbit (for example after another subscriber's `beforeQuery` failed, or on some driver failures)
+     kept them for as long as its query runner lived, which for the SQLite drivers is the life of the DataSource;
+   - with `@sqlorbit/knex`, the SQL text of each statement waiting for completion, on the same terms.
+
+   The heap-snapshot tests of that version did not cover these paths.
+2. **"The query string is always dropped."** It was never stored or shown, but in 0.1.0-alpha.1 the whole request URL,
+   query string included, could stay reachable in the process: as the last RegExp subject with `@sqlorbit/http` and
+   the NestJS middleware, and, for as long as the request record was retained, through a path kept under a learned
+   route word of 13 or more characters, or (Express) the template of a router mounted at one literal segment of 13 or
+   more characters.
+
+**What it took to read this data.** Access to the process's memory: a heap dump, a crash or core dump, a debugger, or
+code running in the process. No path was found that exposed it through the dashboard, the APIs, a log or any
+persistence; SQLOrbit wrote it nowhere, and it was data the application itself had handled. If heap or crash dumps of a
+process running 0.1.0-alpha.1 with SQLOrbit enabled left the host (support uploads, monitoring tools, core dumps),
+treat them as possibly containing raw SQL statements, TypeORM parameter values and request URLs with their query
+strings, beyond what the application itself kept. Whether any such dump left a host or was read is not known to the
+project. It has not been ruled out, and no claim is made that this data was never exposed.
+
+**Availability (`@sqlorbit/nestjs`).** In 0.1.0-alpha.1 the request-tracking middleware did not isolate SQLOrbit's own
+failures. An internal error while opening a request's scope could make the application answer that request with an
+error, and one in the response's `finish` or `close` listener would be thrown from an event listener, where it is
+uncaught and, by default, ends the process. No input is known that causes such an error.
+
+**Fixed in** 0.1.0-alpha.2: see "Memory is the trust boundary" under "Known residual risks"
+for what SQLOrbit keeps now and what remains, and the NestJS middleware now leaves a request untracked when SQLOrbit
+fails, without affecting the request or the response. Upgrading is the remedy; there is no configuration that removed
+these effects in 0.1.0-alpha.1 other than disabling SQLOrbit.
+
+**What is guaranteed now, and what is not.** Once a statement is recorded or a request has ended, SQLOrbit's retained
+state (events, rows, request records, analysis, and the adapters' entries for queries in flight) keeps none of its raw
+SQL text, parameter values or request URL reachable, and SQLOrbit leaves none of it as the RegExp subject. Entries for
+queries in flight hold a seeded, non-cryptographic hash and lengths instead of the text. This is checked with heap
+snapshots in the unit tests for the cases named in this document, on Node.js 22 and 24; it is not a proof that no other
+path exists. It is not a guarantee about process memory: statements and URLs still pass through SQLOrbit transiently, a
+heap dump also contains the application's and the driver's own copies and freed strings the garbage collector has not
+yet reclaimed, and with `@sqlorbit/nestjs` the path of a request to the dashboard itself can stay the RegExp subject
+until the next match. Anyone who can inspect the process can read raw data there; neither restricted capture nor any
+other setting is a defence against that.
+
+## Production use
+
+SQLOrbit is a development diagnostics tool. Production use is **limited and experimental**: it is supported only as a
+deliberate experiment with `profile: "production"` (restricted capture, sampling, overload protection) and no
+dashboard, enabled on purpose and preferably on a subset of instances, with CPU headroom, while watching
+`resources()` and the process's own CPU and memory. That profile was measured under load with one stack on one machine
+(LIMITATIONS.md, "Production profile under local load (M5)"); it is not qualified for continuous production use, and
+no independent human security audit has taken place.
+
+## SQL confidentiality: protections and assurance
+
+These are two different things: what SQLOrbit does on every connection, and for which connections a separate-context
+AI-assisted assessment examines whether that works.
+
+**Protections, on every connection:**
+- Parameter values are never stored or shown.
+- No text of a failed statement is kept.
+- String literals, numbers, comments, and every unquoted `TRUE`, `FALSE` and `NULL` are removed, the last three also where they are
+  no value, as in `NOT NULL`. Other names are kept by design, and so are the words of a fixed list in SET
+  statements ([LIMITATIONS.md](LIMITATIONS.md), "Text in name positions").
+- Text that SQLOrbit cannot read safely is withheld: engines without verified rules, statement forms it does not know, and what
+  follows an ambiguity. On MariaDB and MySQL that includes everything from the first non-ASCII character on.
+- `capture: "restricted"` keeps no SQL text at all.
+
+**Assurance on MariaDB and MySQL, for 0.1.0-alpha.2.** The assessment of this version covers only connections for
+which all of this is true:
+
+| Item | Scope |
+|---|---|
+| Server | MariaDB 10.11.19 or 11.4.13, or MySQL 8.0.46 or 8.4.13: exactly the four Docker image builds below, for linux/amd64, with their default settings and the server character set `utf8mb4` |
+| Client character set | `utf8mb4`, the default of mysql2 |
+| `sql_mode` | The image's default, or set to `ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES`; on MariaDB also to `ORACLE` or `MSSQL` |
+| Driver and adapter | mysql2 3.27.0, through `@sqlorbit/mysql2` |
+| Changes | None of the character set or `sql_mode` while earlier statements still wait in the driver's queue |
+
+The four server builds, each an official Docker image, named by its digest:
+
+| Server | Image |
+|---|---|
+| MariaDB 10.11.19 | `mariadb@sha256:0d0945c57f75b3a3b9ebe71aedaaad005fa5305054e8fca3d2e42a8c92b43b5e` |
+| MariaDB 11.4.13 | `mariadb@sha256:d1891ede5a559f1086f55053bb8cc1569b0298338c4d72d71725a7f74f6ba620` |
+| MySQL 8.0.46 | `mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b` |
+| MySQL 8.4.13 | `mysql@sha256:76f0358884cb92d9a086d24e5671c38048d3fef40f2588703d73eb55392d6b69` |
+
+Any other build is outside this scope, an official one with the same version number included.
+`docker image inspect --format "{{.RepoDigests}}" <image>` shows the digest of an image.
+`SELECT VERSION(), @@character_set_client, @@sql_mode` shows the values of a connection.
+
+**Everywhere else on MariaDB and MySQL, it is not established that the protections hold.** That means every other client
+character set, server version or build, SQL mode and driver version, and the other SQLOrbit adapters on these servers. The
+range of mysql2 versions that SQLOrbit supports is wider than the one version assessed. SQLOrbit cannot see a
+connection's character set and gives no warning. No exposure is known there in this version. That does not show that there is none.
+
+**Recommended there: `capture: "restricted"`,** and wherever a value from an SQL statement on the dashboard would be
+unacceptable. It keeps no SQL text, so a statement that SQLOrbit reads differently from the server leaves no text
+behind. You lose the SQL of each row: rows show a fixed label, the statement type and a fingerprint ("Restricted capture
+(M4)" below). It is the default of `profile: "production"`.
+
+**The wider claim was not established, and the scope was narrowed after that.** The goal for this version was a claim for every
+client character set these four servers accept: that no output shows text the server reads as a value or a comment. Every
+assessment of it, the last on 2026-12-26, ended inconclusive. None confirmed an exposure in the code of this version. But
+0.1.0-alpha.1 and an earlier candidate did show a number on swe7 connections, and a large test run without a reported problem
+had missed it. The owner then limited the scope for alpha versions to the table above. The rule for releases did not
+change: a confirmed exposure on any connection, inside that scope or outside it, blocks a release.
+
+**Assurance on PostgreSQL and SQLite, for 0.1.0-alpha.2.** The assessment covers exactly these two configurations:
+
+| Engine | Version | Driver |
+|---|---|---|
+| PostgreSQL | 17.11 (tested in the official Docker image `postgres:17` with its default settings) | `pg` 8.23.1 |
+| SQLite | 3.53.2, the version built into the driver | `better-sqlite3` 12.11.1 |
+
+**For any other version or driver of these two, it is not established that the protections hold,** and `capture: "restricted"` is recommended.
+`SHOW server_version` and `SELECT sqlite_version()` show the version. The list "Versions verified" in
+[LIMITATIONS.md](LIMITATIONS.md) says where SQLOrbit was tested to work. It is not a list of what this assessment covers.
+
+**The first assessment of the narrow scope, on 2026-12-26, ended FAIL.** A Boolean parameter was kept and shown as `TRUE` or `FALSE` when
+the driver or ORM writes values into the SQL text: `query()` of mysql2, Drizzle on it, Sequelize on MariaDB, MySQL and
+PostgreSQL, and MikroORM when its query logging shows parameters (`debug: true`).
+While correcting it, the development side found the same for `null`, shown as `NULL`. 0.1.0-alpha.1 has both errors.
+
+**The second, on 2026-12-27, ended FAIL too.** That correction kept `NULL` where it took it for a part of a table definition. In
+`CREATE TABLE t AS VALUES (NOT NULL)` it is a value, and it was kept and shown. The code of this version has no such
+exception any more: an unquoted `TRUE`, `FALSE` or `NULL` is `?` everywhere.
+
+**The third, also on 2026-12-27, ended INCONCLUSIVE for SQL confidentiality and FAIL for resource limits.** It confirmed no exposure. These
+documents did not say which builds of the four server versions are meant; the table above now does. And the limit of 100,000 tokens
+for one statement could be passed, by up to almost twice, through an executable comment (`/*! … */`) on MariaDB and MySQL when
+`maxInputLength` was raised well above its default. The limit now covers a statement and its comments together.
+
+**The fourth, also on 2026-12-27, ended PASS for SQL confidentiality in this scope and FAIL for resource limits.** On SQLite the same limit
+could be passed by two tokens, by a `CREATE VIRTUAL TABLE` statement that ends at the `(` before its arguments. They were fixed text, not text of the
+statement. Such a statement is now withheld if it does not fit.
+
+**The fifth, also on 2026-12-27, ended PASS for SQL confidentiality in this scope and FAIL for resource limits.** Two documented bounds on
+SQLOrbit's own work did not hold: building a snapshot could take time in the square of the number of endpoints with unfinished requests only, and
+very large `BigInt` values, very long parameter names and very long parameter lists were read or copied beyond the fixed bounds. The first was
+corrected, the second only in part (next paragraph). Checking all other documented bounds, the development side found
+one more: on SQLite, reading a statement with a long run of `:` took time in the square of its length. It is corrected too. None of these exposed
+a text or value.
+
+**The sixth, also on 2026-12-27, ended PASS for SQL confidentiality in this scope and FAIL for resource limits and for the release checks.** The
+bounds on parameters limited what went into a digest, not what was taken from the application's list: a few values were taken before
+the bounds were checked, or twice, and all keys of a class instance passed as parameters were listed. The bounds are now checked before a value is
+taken, and [LIMITATIONS.md](LIMITATIONS.md) states them. The release tool's table of which files can affect which property missed three files. They
+were added, and a new source file that the table does not name now stops a release. None of these exposed a text or value. The correction of the bounds
+was again incomplete (next paragraph).
+
+**The seventh, also on 2026-12-27, ended PASS for SQL confidentiality in this scope and for the release checks, and FAIL for resource limits.**
+Comparing parameters with the numbers of a paging clause read text that was not counted towards the 256 KB, and all keys of a proxy passed as parameters could
+be listed, even twice. Near the bounds, executions with the same values could also count as different. The reading of parameters was then
+rewritten around one budget and one classification instead of being corrected case by case. It no longer looks into a proxy,
+and findings use only parameters read in full. [LIMITATIONS.md](LIMITATIONS.md) says what this costs. None of these exposed a text or value. The
+rewritten reading was still incomplete (next paragraph).
+
+**The eighth, on 2026-12-28, ended PASS for SQL confidentiality in this scope and FAIL for resource limits and for capture attribution.** Reading an
+empty place in a list searched its prototypes and could run a proxy there, and a getter in a list that is referenced more than once ran more than once.
+Module namespaces were taken for plain objects, comparing the names of named parameters was not counted towards the 256 KB, and an execution with unknown
+parameters could still help to make a possible N+1. SQLOrbit now takes own data properties only and runs no getter, counts each pass over the
+names, and leaves such executions out of every threshold. None of these exposed a text or value. This correction was incomplete as well (next paragraph).
+
+**A source review of that correction, also on 2026-12-28 and before any further assessment, found nine more defects.** It read the code and was not an
+assessment. Code of the application could still run in two ways if the application had added getters to built-in prototypes, and what such a getter returned
+could be shown as the number of parameters. A `Map` or another built-in object whose prototype had been replaced was taken for a plain object. Writing
+numbers out and hashing them was counted once instead of twice, a list referenced more than once was read more than once, and a large `BigInt` was
+refused although it fitted. Pagination could hide a possible N+1 in two cases, and an execution with unknown parameters could change which of many equal
+findings was shown. The reported cases were corrected except one, but similar ones remained (next paragraph).
+
+**A second source review, on the same day, found nine points, one of them about confidentiality.** The code of a failed statement's error (such as
+`ER_NO_SUCH_TABLE`) was checked against a fixed list, but the string that came with the error was then kept. If a driver or application had cut it out of a
+longer text, Node.js could keep that whole text in memory with it, the failed statement included. It was in no output. SQLOrbit now keeps
+its own copy of the listed value. 0.1.0-alpha.1 has this defect. The other points: hashing binary data could run a getter that the application had added to a
+built-in constructor, and so could reading the fields of an error; a statement was not recorded if its `parameters` field could not be read;
+a `WeakRef` whose prototype had been replaced was taken for named parameters (now a documented limit, like other such objects); `:id` and `@id` were taken for one placeholder in SQLite; cutting long strings was not counted, and one comparison was counted too high; and strings that differ
+only in half of a surrogate pair counted as equal. The third review (next paragraph) confirmed the correction of the error code and found related points.
+
+**A third source review, on the same day, found 14 points. None is a known exposure in an output. Two are about text kept in memory.** If code of the application ran a
+regular expression while SQLOrbit was recording, the text it matched could stay reachable in Node.js as the last one matched. SQLOrbit now clears it when its work on a statement that
+it admits for recording ends, also if that fails. (For a statement that is sampled out or dropped, SQLOrbit matches nothing and clears nothing; the fixed log line about a failed recording is written after the clearing.) The
+engine and source names of a successful statement were kept as given, so a name cut out of a longer text could keep that text in memory, with `capture: "restricted"` too; they
+are copied now, as those of a failed statement were already. Also corrected: a statement recorded by code that ran during another recording could be counted twice in the memory
+estimate; parameters or an error number inherited from `Object.prototype`; three mistakes about paging clauses that could hide a possible N+1; and the part that is read of a very large
+negative `BigInt`. A check added for `WeakRef` objects could prolong the life of their target and was removed. The rest are limits, described in
+[LIMITATIONS.md](LIMITATIONS.md) ("Parameter values are read within fixed bounds"). The owner accepted two of them: code of native objects that the application
+passes as named parameters or as an error can run when SQLOrbit reads them (P-1), and SQLOrbit empties the last-match properties of `RegExp` (P-2).
+
+**The assessment of that code, on 2026-12-28, passed SQL confidentiality, in the scope above, and resource limits, and failed on two effects on the application.** Neither exposes SQL or
+values. SQLOrbit changed the `lastIndex` of a regular expression that the application had configured in `ignoreQueries` or `nPlusOne.ignore`. And if such a
+pattern threw a `Proxy`, writing the log line about it could run code of that `Proxy`. The kind of a thrown value is
+named without running its code now.
+
+**The assessment of the first correction, on the same day, again passed SQL confidentiality and failed on patterns.** Patterns with a matching method of their own, and some `Proxy`
+objects, could still be changed, or run code of the application without a bound on its work. Neither exposes SQL or values. Such patterns are refused at startup now. SQLOrbit
+copies an ordinary regular expression when it starts and matches with the copy only.
+
+**The assessment of the final code, also on 2026-12-28, passed SQL confidentiality, in the scope above, resource limits and capture attribution.** It confirmed no
+violation and left two small points: these documents did not say that a few unusual patterns stop the startup with another error than
+`SQLOrbitConfigError` ([LIMITATIONS.md](LIMITATIONS.md) now does), and one test could cover more. The assessor read the code and the saved records of
+earlier runs, and ran no tests. The other four properties passed in earlier assessments, and nothing that belongs to them has changed since.
+
+All these assessments were made by an AI model in a separate context. They rest on tests and code reading, and are not a proof
+or an independent audit. The test method was itself tested with deliberately broken builds, and it noticed all five. Those trials
+tested other character sets, not utf8mb4. They do not by themselves show that it would notice every such error on utf8mb4.
 
 ## Safe defaults
 
@@ -28,7 +253,9 @@ the release criteria, REMEDIATION.md and the SRC-01 reports) are not published (
 | When disabled | No routes are registered (dashboard URLs return the app's normal 404), no middleware is installed, the TypeORM subscriber has no hooks, `record()` returns immediately. |
 | Allowed hosts | The dashboard answers only when the `Host` header names an allowed host: by default `localhost`, `127.0.0.1` or `[::1]` (any port). `allowedHosts` replaces that list with exact names and optional ports (no wildcards). Checked before anything else; `X-Forwarded-Host` is never read. See "Host header and DNS rebinding" below. |
 | Network access | **Local connections only**, in every integration: the separate server (`listen()`, which also binds `127.0.0.1`), the `@sqlorbit/http` middleware and the NestJS module. A dashboard request must arrive over a connection whose peer address is loopback (`127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`) and carry no proxy forwarding header; anything else gets 403 `remote_access_disabled` before the Host check, guards, authentication or the login limiter (security assessment SA-02). No header can make a request local. `allowRemote: true` on the integration opts in to remote clients. See "Network exposure and remote access" below. |
-| Authentication | Required whenever enabled, even in development. Startup **fails** if neither `auth.token` nor `auth.authorize` is configured. There is no default password. |
+| Authentication | Required whenever the dashboard is served, even in development. Startup **fails** if neither `auth.token` nor `auth.authorize` is configured. There is no default password. With `dashboard: false` in `@sqlorbit/http` or the NestJS module (and by default under `profile: "production"`), no dashboard handler, route, server, session or limiter exists, so there is nothing to authenticate to and no `auth` is required (M4, PRD-05). (Changed from "required whenever enabled" in M4, when the dashboard became optional.) |
+| Dashboard under the production profile | **Not served** unless `dashboard: true` is set explicitly (M4). Then every check in "Access control" applies unchanged, and it shows the same restricted data as `snapshot()`: the profile's `capture: "restricted"` is applied when data is recorded, so the dashboard cannot show more. There is no public or unauthenticated mode. |
+| Restricted capture | `capture: "restricted"` (the production profile's default): no SQL text, no deterministic fingerprint and no request path is retained; fingerprints are keyed per process; failed queries keep only their error category. See "Restricted capture (M4)" below. |
 | Token strength | `auth.token` must be 24–1 024 characters. Placeholders, low-variety values, repeated units (`Password1Password1…`), keyboard or alphabet walks and common words (`password`, `secret`, `sqlorbit`…) are rejected at startup. These checks cannot measure randomness, and a hand-made passphrase can still pass: **generate the token** (32 random bytes). Generated tokens (hex, base64, base64url) are rejected about once in 10⁷ by chance, in which case startup fails and a new one must be generated. |
 | Parameter values | Never collected. Only the parameter count and an in-memory keyed hash (see below). |
 | SQL literals | Removed before storage by the tokenizer (strings, numbers, hex/bit literals, dollar-quoted strings, comments). |
@@ -94,8 +321,9 @@ If both `authorize` and `token` are set, both must pass.
   sparse array such as `[, 'localhost']` is refused at startup, because reading the missing entry
   would fall through to `Array.prototype`, where a polluted prototype (or an array given its own
   prototype) could add a host nobody configured. Later changes to the caller's array do not apply.
-  `ignoreQueries` and `nPlusOne.ignore` entries must be non-empty strings or RegExps; an empty
-  string would match, and so silently drop, every statement.
+  `ignoreQueries` and `nPlusOne.ignore` entries must be non-empty strings or ordinary RegExps; an empty
+  string would match, and so silently drop, every statement, and a custom matcher would run its code
+  while SQLOrbit records.
 - Options that requests call are type-checked at startup (G1-I5): `clientAddress`, `secure`,
   `route`, `logger` (`warn` and `error` functions, optional `info`) and `assets` in
   `createSQLOrbitHttp`; `path`, `guards`, `decorators`, `imports` and `assets` in
@@ -141,15 +369,24 @@ If both `authorize` and `token` are set, both must pass.
      addresses did before SA-02.
   In one window an attacker can make at most (1 000 + 4 096 + 1) × `maxFailedLogins` guesses
   (50 970 at the default), however many addresses they control. Memory is 5 097 small entries at
-  most; each attempt does constant work (measured: 200 000 attempts from new addresses in well
-  under a second). Tokens are at least 24 random characters, so this bound is not what protects a
+  most. The limiter's own work per attempt is bounded, however many entries are stored or have
+  expired: no table is iterated. One limiter call removes at most two expired entries per table one
+  by one (the oldest, and the one it looks up), or replaces a table whose windows have all ended.
+  An attempt makes at most two calls and removes at most three expired entries per table one by
+  one, because the entry looked up can be removed only once. This bounds SQLOrbit's operations,
+  not execution time: the JavaScript engine can resize a map or collect garbage, a replaced table
+  included, during an attempt, so no constant time is promised. In 0.1.0-alpha.1 one attempt
+  could remove every expired entry at once (at most 5 096), although this document said that each
+  attempt does constant work. (Measured, not guaranteed: 200 000 attempts from new addresses in
+  well under a second.) Tokens are at least 24 random characters, so this bound is not what protects a
   generated token.
 - **Availability trade-off of that policy (SA-02).** The owner accepted it for 0.1.0-alpha.0 on
   five conditions, and on 2026-11-01, after G1-01 and G1-02 were fixed, re-confirmed the acceptance
   of the remaining local and network-level login lockouts below for the development-first alpha.
   For 0.1.0-alpha.1 these conditions were checked by automated tests on the release candidate, including connections
   from a non-loopback address to applications listening on every interface, and by an AI-assisted assessment. They
-  were not independently verified. Tests from a second machine and behind a real nginx were not run; the documented
+  were not independently verified, and they are results for 0.1.0-alpha.1 only: for 0.1.0-alpha.2, whose limiter
+  implementation changed, see "Not verified for 0.1.0-alpha.2" above. Tests from a second machine and behind a real nginx were not run; the documented
   limitation for a same-host proxy that adds no forwarding header stands. This accepts these limitations; it does not claim that
   they are prevented. In particular, processes on this machine, and clients of a same-host relay
   that adds no forwarding header, are not kept out. See
@@ -241,6 +478,9 @@ limiter, CSRF checks, CSP and the other headers are identical to the NestJS inte
   dashboard routes (everything else is a 404) and is closed by `sqlOrbit.close()`.
 - **Disabled** (production default): nothing is served; dashboard URLs reach your application as
   any other URL, and no authentication configuration is required.
+- **`dashboard: false`** (M4; the default under `profile: "production"`): requests are tracked, nothing is served
+  and no dashboard state is created. URLs below `path` are ordinary application requests (and are recorded like any
+  other). `listen()` starts no server. The NestJS module behaves the same way and registers no controller.
 
 ### Host header and DNS rebinding
 
@@ -478,7 +718,7 @@ into an allowed client.
 |---|---|---|
 | `@sqlorbit/mysql2` | Subscribes to mysql2's `diagnostics_channel` channels; binds SQLOrbit's own `AsyncLocalStorage` to the pool-checkout channel and to the start of query and execute callbacks (mysql2 runs those in the context of whichever request opened the connection). Nothing is patched. | Channels are process-wide: every mysql2 connection is recorded (use `filter`). With *any* subscriber attached, mysql2 itself adds an internal `error` listener to event-style queries (`conn.query(sql)` without callback); an unhandled query error then no longer throws from the emitter. This is mysql2's behaviour with tracing enabled (the same happens with APM tools). |
 | `@sqlorbit/pg` | Defines an own `query` property on each instrumented client instance and an own `connect` on the instrumented pool. Prototypes and the `pg` module are untouched. | The wrapper sees the SQL text and parameter values in memory (as the driver does) and passes them to the normalizer and the keyed hash; neither is stored raw. Restored on dispose; if another library wrapped the method later, SQLOrbit's wrapper stays in place and passes everything through. Pool-checkout and query callbacks run in the caller's async context (intended; pg runs them in the context of whichever request opened the connection; see ARCHITECTURE.md). |
-| `@sqlorbit/knex` | Adds three listeners (`query`, `query-response`, `query-error`) to the Knex instance; removes them on dispose. Nothing is patched. | The listeners receive the SQL text and `bindings` in memory (as Knex's own listeners do) and pass them to the normalizer and the keyed hash; neither is stored raw. Knex appends the SQL **with bindings filled in** to the message of every driver error (`err.message`); SQLOrbit never stores error messages (only the classified code, errno and SQLSTATE), so these values do not reach the dashboard. In-flight entries hold timing and the request context only, never bindings, and are bounded (1 000). |
+| `@sqlorbit/knex` | Adds three listeners (`query`, `query-response`, `query-error`) to the Knex instance; removes them on dispose. Nothing is patched. | The listeners receive the SQL text and `bindings` in memory (as Knex's own listeners do) and pass them to the normalizer and the keyed hash; neither is stored raw. Knex appends the SQL **with bindings filled in** to the message of every driver error (`err.message`); SQLOrbit never stores error messages (only the classified code, errno and SQLSTATE), so these values do not reach the dashboard. In-flight entries hold timing and the request context, never bindings; since M2 they hold the hand-off offer, with its SQL text, only until the offer has expired (before M2, for as long as the statement waited for completion, PRD-09). They are bounded per instance (1 000) and, together with every other adapter's, by `maxPendingQueries`. |
 | `@sqlorbit/sequelize` | Adds one `beforeQuery` hook to the Sequelize instance and, per query, an own `run` property on the `Query` object that hook receives; removed on dispose. No prototype, module or `Sequelize` class is changed; logging settings are not read or changed. | The wrapper sees the SQL text (Sequelize writes most values into it as escaped literals) and bind parameters in memory and passes them to the normalizer and the keyed hash; neither is stored raw. Sequelize's errors carry the SQL, the bind parameters and the driver's message (`sql`, `parameters`, `original`); SQLOrbit takes only the classified code, errno and SQLSTATE from the driver error. |
 | `@sqlorbit/mikro-orm` | Nothing until you pass its `loggerFactory` to `MikroORM.init()`; then the logger MikroORM gets is your own logger inside a `Proxy` that intercepts `logQuery` only. MikroORM, its prototypes and your logger are not changed; your logger's output and settings (`debug`, `logger`, highlighting) are untouched. | The wrapper reads `query`, `params`, `took` and `level` from each `logQuery` call in memory and passes SQL and parameters to the normalizer and the keyed hash; neither is stored raw. MikroORM 6 writes the parameter values into the logged SQL as literals; they are removed like any literal, and with the mysql/mariadb engines a value with a quote or backslash cuts the stored statement (fail closed). Failures arrive without an error object, so no driver text can be stored. Whatever your own logger prints (for example with `debug: ['query-params']`) is your logger's behaviour, unchanged by SQLOrbit. |
 | `@sqlorbit/prisma` | Nothing until you pass `so.adapter(…)` to `new PrismaClient()` and `$extends(so.extension)`; then Prisma gets your driver adapter inside a `Proxy` that intercepts the statement methods, and the extension only records which requests started operations when. Prisma, the adapter, its pool and your client options (`log`, `$on`) are not changed. | The wrapper sees each statement's SQL (placeholders) and its argument array in memory, as the driver does, and passes them to the normalizer and the keyed hash; neither is stored raw. A failed statement is classified from the database code in `DriverAdapterError.cause.originalCode` only; the error's `originalMessage`, which can contain values, is never read into the record. The scoped hand-off holds the SQL text and the decided request for one statement, in its async context only. Prisma's CLI (a peer dependency of `@prisma/client`, installed also in production) checks for updates and sends usage data unless `CHECKPOINT_DISABLE=1`; SQLOrbit's own scripts set it, SQLOrbit itself never runs the CLI. |
@@ -516,8 +756,11 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
     in MySQL/MariaDB, `standard_conforming_strings` in PostgreSQL), e.g. `'C:\'`. When the two
     readings disagree, everything after that literal is replaced by
     `/* rest redacted: ambiguous quoting */` and the statement is marked truncated.
-  - In MySQL/MariaDB, `--` followed by whitespace or any control character starts a comment, as on
-    the server.
+  - In MySQL/MariaDB, SQLOrbit reads `--` followed by whitespace or an ASCII control character other
+    than DEL as the start of a comment, as the servers do. Directly before DEL, the servers start a
+    comment in most client character sets and none in eight. So nothing after such a `--` is read: the
+    rest is replaced by the same marker. See the bullet "MariaDB and MySQL: the connection's character
+    set is not used" below.
   - For engines other than MySQL/MariaDB/PostgreSQL/SQLite, `"…"` is treated as a string and `#` as a
     comment.
   - Where the server may end a comment elsewhere than SQLOrbit, or not read a comment at all, the
@@ -525,7 +768,8 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
     is replaced by the same marker if the comment contains a quote or `$` (unknown engines: `#`,
     `--` not followed by whitespace, and any block comment containing `/*`, which PostgreSQL and SQL
     Server nest; MySQL/MariaDB: executable comments `/*! … */` and optimizer hints `/*+ … */`, which
-    are lexed as SQL). In SQLite `#name` is a parameter, not a comment.
+    are lexed as SQL). In SQLite `#name` is a parameter, not a comment. On MySQL/MariaDB,
+    nothing after a `--` directly followed by DEL is kept, whatever it contains.
   - Outside MySQL/MariaDB, a number followed by letters or `_` (`1_000_000`, `0o17`, `123and`) is
     one literal; MySQL/MariaDB identifiers may start with a digit (`1st_table`) and are kept. A
     MySQL/MariaDB number with a fraction or exponent ends at the first letter, as on the server:
@@ -533,16 +777,16 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   - Engine-specific lexing confirmed on the real servers (SA-01): PostgreSQL ends `--` comments at
     `\r` as well as `\n`, reads `@` as an operator (`@31337` is `@ ?`) and `` ` `` as an operator
     character, and allows `$` inside identifiers (`a$b$`, which is why a dollar quote must follow
-    whitespace); MySQL/MariaDB start a `--` comment before DEL too, and lex MariaDB's `/*M! … */`
-    like `/*! … */`. An executable comment or optimizer hint holding a quote, `#`, `--` or `/*`
+    whitespace); MySQL/MariaDB start a `--` comment before DEL too, except in the eight
+    client character sets listed below, and lex MariaDB's `/*M! … */` like `/*! … */`. An executable comment or optimizer hint holding a quote, `#`, `--` or `/*`
     redacts the rest, since those can hide its `*/`. SQLite reads `[…]` as an identifier and
     `$name`, `@name`, `:name` and `?NNN` as parameters, and has no dollar quoting. U+00A0 is an
     identifier character on PostgreSQL, SQLite, and MariaDB and MySQL on UTF-8, not whitespace. On another MariaDB or MySQL client character set it can be whitespace, and a statement's reading depends on the connection: see below.
-  - **MariaDB and MySQL: no reading depends on an encoding (SRC-01, R-1 and K-1).** This code reads characters and the server reads bytes, in a client character set a driver's events do not show and that can change during a connection's life without any statement showing it. ASCII means the same in every client character set the servers allow, with one exception: swe7, a 7-bit Swedish character set. On a swe7 connection the servers read `[ ] ^ { } ~`, and on MySQL also a `\` outside a string, as letters, so `not~null` is one word, and at the root of a SET value one word is a text value. String literals, numbers, comments and quoted names are removed as before. A SET statement that contains any of these characters is now recorded as `SET ?`: nothing after `SET` is kept, neither its words nor its punctuation. The same applies to a SET statement in which SQLOrbit stops reading (at a non-ASCII character, a `[` or a control character, or at the length limit), because the last word read may continue on the server. Pre-release development builds could show parts of such values. **How this was checked:** the development side wrote the fix and checked it with regression tests and a comparison of the old and new output on over 500,000 synthetic statements, in which no output kept more than before. The fix was not confirmed by a separate-context assessment, and no independent review took place. What SQLOrbit displays for swe7 statements other than SET statements, and how it groups them, can differ from the server's reading; a name such as `a~b` is shown as `a ~ b`. *(The servers' reading was taken from their published source code. Not run on a live server.)* So on these engines nothing after a statement's first non-ASCII character is read, on any connection; the rest is the fixed text `/* rest redacted: encoding not verified */`, and the row is marked withheld. There is no way to declare or verify UTF-8: the option and functions that did (`mysqlClientEncoding`, `declareMysqlClientEncoding`, `verifyMysql2ClientEncoding`) were removed and throw `SQLOrbitConfigError`, because a declaration could become wrong unseen (K-1). The claim R-1 replaced, that U+00A0 is an identifier character "on all three", was false on non-UTF-8 connections: comment text and string literals reached every output.
+  - **MariaDB and MySQL: the connection's character set is not used, and two differences in how servers read ASCII are known (SRC-01, R-1 and K-1).** This code reads characters and the server reads bytes, in a client character set a driver's events do not show and that can change during a connection's life without any statement showing it. ASCII does not mean exactly the same in every client character set the servers allow; two differences are known. The development side looked for others on four server versions and found none (below). That is a test result, not a proof, and it covers no other version. What this bullet says about client character sets other than utf8mb4 describes the code and what tests showed. An assessment has not established it ("SQL confidentiality: protections and assurance" above). **swe7,** a 7-bit Swedish character set: on a swe7 connection the servers read `[ ] ^ { } ~`, and on MySQL also a `\` outside a string, as letters, so `not~null` is one word, and at the root of a SET value one word is a text value. In the name of a user variable (`@a|b`) they read `|`, `\`, `` ` `` and `@` as letters too. **A `` ` `` or a second `@` in such a name:** on a swe7 connection `` @a`b `` is one variable, so in `` SELECT @a`b, 42 AS c, @d` `` the 42 is a value. 0.1.0-alpha.1 read a quoted name between the two `` ` `` and **showed the number** on the dashboard and in the API. This was found on 2026-12-24 and confirmed on the four server versions named below. It needs a swe7 connection, a variable whose name contains a `` ` `` and is written without quotes, and another `` ` `` later in the statement; string literals and comments in the same place were withheld in the cases tested. Since 0.1.0-alpha.2, on any MariaDB or MySQL connection, nothing is kept from an `@` on when the longest name a server could read after it contains a `` ` `` or a second `@`: the rest is `/* rest redacted: ambiguous quoting */`. A quoted variable (`` @`a` ``), a system variable (`@@a`) and an account (`'u'@'h'`) are read as before. Apart from this, string literals, numbers and comments are removed on swe7 connections as on others. Since 0.1.0-alpha.1, a SET statement that contains any of these characters is recorded as `SET ?`: nothing after `SET` is kept, neither its words nor its punctuation. The same applies to a SET statement in which SQLOrbit stops reading (at a non-ASCII character, a `[` or a control character, or at the length limit), because the last word read may continue on the server. Development builds before 0.1.0-alpha.1 could show parts of such values. **DEL (0x7F) directly after `--`:** in cp1251, cp1257, cp852, cp866, keybcs2, latin2, macce and macroman the servers start no comment there; in the other sets they do. SQLOrbit cannot see which set a connection uses, so since 0.1.0-alpha.2 it reads nothing after `--` and DEL on any MariaDB or MySQL connection: the rest is `/* rest redacted: ambiguous quoting */`. **You lose** the rest of such statements, which are rare. 0.1.0-alpha.1 read a comment there on every connection, removed the rest of the line and read on. In the eight sets, text that is inside a string literal for the server could then be read as names. It stayed out of the outputs only because the servers tested refused such statements, and SQLOrbit no longer relies on that. The SECURITY.md of 0.1.0-alpha.1 also named swe7 as the only exception. **How the SET rule was checked, before 0.1.0-alpha.1:** the development side wrote the fix and checked it with regression tests and a comparison of the old and new output on over 500,000 synthetic statements, in which no output kept more than before. The fix was not confirmed by a separate-context assessment, and no independent review took place. What SQLOrbit displays for swe7 statements other than SET statements, and how it groups them, can differ from the server's reading; a name such as `a~b` is shown as `a ~ b`. *(The servers' reading of swe7 was first taken from their published source code. On 2026-12-23 the development side tested it, and the reading of ASCII in general, on MariaDB 10.11.19 and 11.4.13 and MySQL 8.0.46 and 8.4.13, through mysql2 3.24.6. In every client character set these servers accept (36 on MariaDB, 37 on MySQL), it put every ASCII byte, one at a time, in 23 kinds of place, in the default SQL mode, `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` and `ANSI`, and on MariaDB also `ORACLE` and `MSSQL`, and compared the values, names and errors the servers returned with those for utf8mb4. It found the two differences above and no other; it missed that `` ` `` and `@` are letters in the name of a user variable on swe7, which a corrected check found on 2026-12-24. Regression tests check the role of each character SQLOrbit relies on from the values the servers return, DEL after `--` in ten character sets and six kinds of statement, and swe7 in statements other than SET. Those tests kept mysql2 from following the change of character set. **Once mysql2 follows a change to armscii8,** it sends `(`, `)`, `,`, `-` and `.` as other bytes, so `-- ` starts no comment for the server, and SQLOrbit's reading of such a statement can differ from the server's. The four servers refuse every such statement tested that has one of these characters outside a literal, a comment or a quoted name, and SQLOrbit keeps no text of a statement that failed. That, and not its own reading, is why no value was found in an output there. The regression tests ran again on the four servers on 2026-12-23 through mysql2 3.27.0, also with the driver following the change in every accepted set. This covers no other server version, driver or SQL mode. It is not a proof that no other difference exists, and it was not independently reviewed.)* So on these engines the normalization, which makes the SQL text that is kept, shown and grouped by, reads nothing after a statement's first non-ASCII character, on any connection; the rest is the fixed text `/* rest redacted: encoding not verified */`, and the row is marked withheld. The limit is on the normalization only: while recording is active, the TypeORM integration reads the whole text to pair a completion with its start, and keeps a hash and lengths of it in memory, not the text. There is no way to declare or verify UTF-8: the option and functions that did (`mysqlClientEncoding`, `declareMysqlClientEncoding`, `verifyMysql2ClientEncoding`) were removed before 0.1.0-alpha.1 and throw `SQLOrbitConfigError`, because a declaration could become wrong unseen (K-1). The claim R-1 replaced, that U+00A0 is an identifier character "on all three", was false on non-UTF-8 connections: in development builds before 0.1.0-alpha.1, comment text and string literals reached every output.
   - **MariaDB and MySQL: no reading depends on `sql_mode` (SRC-01, X-1).** A server-wide default or `init_connect` shows in no statement, so no mode is assumed. MariaDB's `MSSQL` mode reads `[…]` as a quoted identifier; in every other mode, and on MySQL in every mode, a `[` outside a literal is a syntax error. The two readings agree up to the first one, and nothing after it is read. A `[` in an executable comment or hint withholds it, since it can hide the comment's end. The other flags those lexers read do not add a delimiter (read in `sql_lex.cc` of MariaDB 10.11 and 11.4 and MySQL 8.0 and 8.4; each flag run live). Those lexers also read other session settings: the client character set, above, and, on MySQL 8.0, `option_bits`. What `option_bits` changes was not traced, and this list is not claimed to be complete. A live test fails if MariaDB lists a flag it was not read for.
   - **PostgreSQL: a name is one lexeme, not one token (SRC-01, X-2).** `U&"…"` with an optional `UESCAPE '…'` is one identifier to the server and three to five tokens to this code. SQL/XML names, which the server writes into its result, are found with the same `nameEnd` as `ALTER ROLE` names, and leave one `?`. It is the only name of more than one token in `scan.l`.
   - **PostgreSQL: no reading depends on the client encoding where backslashes escape (SRC-01, X-3).** `pg` sends UTF-8, but a server with a client-only `client_encoding` (SJIS, BIG5, GBK and the like) reads the bytes in that encoding, and the bytes of a non-ASCII character can then take the byte after them. A backslash after a non-ASCII character in a literal is therefore not known to escape anything, and nothing after that literal is read (`/* rest redacted: ambiguous quoting */`). The server's default `backslash_quote = safe_encoding` refuses the case the review found; this rule does not rely on it.
-  - **K-1: removed; accepted for 0.1.0-alpha.1, not independently verified.** The UTF-8 declaration that K-1 showed could be invalidated unseen no longer exists, so no route can invalidate it. The source shows this: `mysqlClientEncoding` and `declareMysqlClientEncoding` throw `SQLOrbitConfigError`, `verifyMysql2ClientEncoding` rejects with it, and on MariaDB and MySQL nothing after a statement's first non-ASCII character is read. Whether that closes K-1 is for an outside reviewer. For 0.1.0-alpha.1 the owner accepted K-1 as a Medium finding. The removal is covered by regression tests, on real MariaDB and MySQL servers among others. Regression tests of the specific routes the original review named do not exist, and neither an independent nor a separate-context review confirmed the removal. The assumption that ASCII means the same in every character set was found false for swe7, and the word just before the first non-ASCII character was found to be kept in SET values although the server may read it as part of a longer word. Both were fixed by the development side for this release, without a separate-context confirmation. See the bullet "MariaDB and MySQL: no reading depends on an encoding". K-1 stays open for every later release.
+  - **K-1: removed; accepted for 0.1.0-alpha.1, not independently verified.** The UTF-8 declaration that K-1 showed could be invalidated unseen no longer exists, so no route can invalidate it. The source shows this: `mysqlClientEncoding` and `declareMysqlClientEncoding` throw `SQLOrbitConfigError`, `verifyMysql2ClientEncoding` rejects with it, and on MariaDB and MySQL the normalization reads nothing after a statement's first non-ASCII character. Whether that closes K-1 is for an outside reviewer. For 0.1.0-alpha.1 the owner accepted K-1 as a Medium finding. The removal is covered by regression tests, on real MariaDB and MySQL servers among others. Regression tests of the four routes the original review confirmed were added on 2026-12-23, after 0.1.0-alpha.1: a prepared statement on MariaDB and MySQL, and `EXECUTE IMMEDIATE`, `BEGIN NOT ATOMIC` and `IF … THEN` on MariaDB (MySQL refuses these three). In them the marker text placed after a statement's first non-ASCII character reached no output. The development side wrote and ran them. The separate-context AI-assisted assessment of 2026-12-25 read the removed paths and ran these tests. K-1 belongs to SQL confidentiality, and that property did not pass: its result was INCONCLUSIVE in every assessment up to 2026-12-26, and FAIL in the one of 2026-12-26 for the narrower scope, because of Boolean parameters and not of K-1 ("SQL confidentiality: protections and assurance" above). No independent review confirmed the removal. The assumption that ASCII means the same in every character set was found false for swe7, and the word just before the first non-ASCII character was found to be kept in SET values although the server may read it as part of a longer word. For SET statements, the development side corrected how SQLOrbit handles both before 0.1.0-alpha.1 was published, without a separate-context confirmation. The assumption is also false for DEL directly after `--` in eight other character sets, which was documented after 0.1.0-alpha.1 and which 0.1.0-alpha.2 handles by reading nothing after it. What was to be claimed instead, for the four server versions tested only, is that no output shows text those servers read as a value or a comment, in any client character set. The assessments did not establish that, and 0.1.0-alpha.2 does not claim it. Its narrower scope, utf8mb4 connections only, is in "SQL confidentiality: protections and assurance" above. See the bullet "MariaDB and MySQL: the connection's character set is not used". K-1 is assessed again whenever a later release changes what it rests on.
   - Fail-closed rules where engines may disagree: a control character outside a literal or comment,
     a quoted identifier holding another quote character, `--` or `/*`, and, for unknown engines, a
     lone `\r` in a line comment, a `[` whose `]` comes after a quote, a dollar-quoted body holding a
@@ -552,7 +796,11 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
     constructs on PostgreSQL, MariaDB and SQLite, checks that the server reads the marker as a
     literal or comment, and that SQLOrbit keeps none of it.
   - The stored SQL is a fresh string: it never shares memory with the raw statement, so retained
-    events do not keep raw SQL text reachable (checked with a heap snapshot in the unit tests).
+    events do not keep raw SQL text reachable (checked with a heap snapshot in the unit tests). A
+    statement longer than `maxQueryLength` is stored as a copy of its first `maxQueryLength`
+    characters, which keeps nothing else of it reachable. Up to 0.1.0-alpha.1 that cut kept the
+    whole normalized statement (no literals) reachable until a snapshot read it (production
+    readiness finding PRD-01).
 - **Failed statements**: no text of the SQL is stored, and nothing derived from it but its statement
   type. Every event recorded as failed (any `error` other than `undefined` / `null`), in every dialect
   and whatever the error, is stored with the fixed text `/* failed statements: SQL withheld */`
@@ -585,8 +833,11 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   process and never exposed. SQLOrbit uses the digests to compare executions for query diagnostics.
   In-process consumers can see `paramHash` and, when available, `rowKeyHash` on the events returned by
   `record()` and `store.getEvents()`. Dashboard HTTP responses omit both fields. Values are read within fixed bounds, and a value
-  that is an object, a `Map`, a `Set` or a class instance only by its kind, so the work per execution
-  is bounded and no value is read beyond what the hash needs (A-2, LIMITATIONS.md). Anyone who can read process memory
+  that is an object, a `Map`, a `Set`, a class instance or a proxy only by its kind. Reading them runs no getter and no trap of a proxy. Native
+  callbacks of an object that Node.js or an add-on made can run (LIMITATIONS.md, P-1, accepted by the owner), and their time and memory are not counted. SQLOrbit's own work per
+  execution is bounded, except that the keys of an object of named parameters are listed once, in time linear in their number (accepted as A-2). What the
+  JavaScript engine does within one operation is not counted. No value is read beyond
+  what the hash needs (A-2, LIMITATIONS.md). Anyone who can read process memory
   could still try to brute-force low-entropy values (e.g. small integers) from it, but they could
   equally read your application's own memory.
 - **Errors**: a category and a **fixed description** chosen by SQLOrbit from the error number or
@@ -597,7 +848,9 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   (PostgreSQL's error codes and those MySQL/MariaDB report). A `SIGNAL` statement can raise any error
   number and SQLSTATE with a `MESSAGE_TEXT` built from row data, PL/pgSQL `RAISE … USING ERRCODE` any
   five characters, and any adapter or application can throw an object with any `code`: a well-formed
-  value can still carry data, so anything else is left out and only the category remains. The
+  value can still carry data, so anything else is left out and only the category remains. What is kept is SQLOrbit's own
+  copy of the listed value, not the string of the error. A field of the error is read only if it is plain data, its own or on one of the next seven prototypes: a getter is not run,
+  and the field then counts as missing. Native callbacks of such an object are part of P-1. The
   driver's own message is never stored. The category is always one of the 9 fixed values: a classifier
   registered with `registerErrorClassifier()` that answers anything else, or throws, is treated as
   having no answer (F-3), and classifiers are kept in a `Map`, so labels such as `constructor` or
@@ -619,8 +872,48 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   Otherwise it becomes `:param`, and later segments always become `/…`
   (`/reset-password/<token>` → `/reset-password/…` once a `/reset-password/...` route exists, else
   `/:param/…`; `/deadbeefcafe` → `/:param`). NestJS 11 reports its catch-all 404 route as
-  `/{*path}`. The query string is always dropped. Headers, cookies and bodies
-  are never read (except the login form's `token` field).
+  `/{*path}`, NestJS 10 as `/*`. The query string is always dropped, and the stored path and the stored route template
+  are strings of their own, so neither keeps the request URL reachable. Up to 0.1.0-alpha.1 both
+  could, though neither was ever stored as text or shown: a path kept under a learned route word of
+  13 or more characters (`/notifications/…`, PRD-07), and, with Express, the template of a router
+  mounted at one literal segment of 13 or more characters (`app.use('/organizations', router)`)
+  once the instance had learned its 256 route words (finding F1 of the M1 verification). Each kept
+  the whole URL, query string included, reachable for as long as the request record was retained.
+  Headers, cookies and bodies are never read (except the login form's `token` field).
+
+### Restricted capture (M4)
+
+`capture: "restricted"` (experimental, the default of `profile: "production"`) limits what is **retained**:
+
+- **SQL text:** every successful statement is stored under a fixed label (`/* restricted capture: SQL not retained */`)
+  and its statement type. Table, column and other identifiers therefore appear nowhere in the snapshot, the details
+  APIs, `resources()` or the dashboard.
+- **Fingerprints:** the deterministic fingerprint (a hash of the normalized SQL, the same in every process) is not
+  retained or shown. Rows are identified by `"r"` and 16 hex digits of HMAC-SHA256 under a random key generated per
+  process and never serialized or logged. Without the key, a guessed statement cannot be confirmed by computing its
+  fingerprint, as it can with a deterministic one. They are stable only within the process: they cannot be compared
+  across processes or restarts.
+- **Request paths:** not read; a request is grouped by the route template its framework reports (`/users/:id`), or
+  under a fixed label. Route templates come from the application's code and are retained. Request ids are
+  generated by SQLOrbit (a random per-process prefix and a counter) and contain no application data.
+- **Errors:** a failed query keeps only its error category and the fixed description; not the driver's code, errno or
+  SQLSTATE. Failed statements' SQL was already withheld in every mode.
+- **Unchanged:** parameter values are never collected; parameter digests stay internal and are never exposed.
+
+What it does not change: each statement is still read and normalized **transiently** while it is recorded (to
+classify it, find pagination and compute digests), and `ignoreQueries` and `nPlusOne.ignore` are matched then. Someone
+who can inspect the process (a debugger, a heap dump, the process's memory) can see statements in flight, as with
+any code that handles them; restricted capture is not a defence against privileged inspection of the host process.
+What a keyed fingerprint does not hide: it is still an identifier. Within one process, equal fingerprints mean equal
+normalized statements, and what is retained beside it (statement type, route template, counts, timings, N+1 and
+repeated-query findings) is observable to whoever can read the diagnostics. Someone who can also send requests to the
+application, or who knows its code, may link a fingerprint to an endpoint or a statement by correlating their own
+traffic with these figures. Restricted capture prevents the statement text from being retained and read back; it does
+not prevent inference from behaviour. Access to the diagnostics should be treated as access to the application's
+query structure.
+
+Heap-retention tests (`packages/core/test/profile.test.ts`) check that the statement text, table names and request
+paths of recorded queries are not reachable from retained state once the application has dropped them.
 
 ## Known residual risks
 
@@ -670,7 +963,36 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
   elsewhere; an unterminated quoted identifier in any dialect swallows the rest of the statement.
 - **Memory is the trust boundary.** Raw SQL and parameters pass through SQLOrbit functions
   transiently (as they pass through your ORM). Heap dumps of the process contain whatever the
-  application itself holds.
+  application itself holds. Once a statement is recorded or an application request has ended,
+  SQLOrbit's retained state (events, rows, request records, analysis) keeps none of its raw text
+  reachable, and SQLOrbit leaves none of it as the subject of the RegExp legacy statics
+  (`RegExp.input`, `$_`), which every successful match in the process sets and keeps until the next
+  one. This is checked with heap snapshots in the unit tests for the cases named here, on Node.js 22
+  and 24; it is not a proof that no other path exists. No heap-snapshot test runs through the NestJS
+  middleware. For `@sqlorbit/nestjs` this statement rests on reading its code, which takes the path of a request
+  from the same `requestPathname()` as `@sqlorbit/http` (it uses no RegExp), and on ordinary tests of that
+  integration. One exception remains: with `@sqlorbit/nestjs`,
+  the path of a request to the dashboard itself can stay the RegExp subject until the next match. Up to
+  M1 there was a second one (production readiness finding PRD-09): the TypeORM integration held each
+  started query's SQL text and parameter values, and the Knex integration the SQL text of each statement
+  waiting for completion, until the query completed, was released or SQLOrbit was detached, so a query
+  that never completed kept them reachable. Since M2 those entries hold a seeded 53-bit hash and the length
+  of the text and a number standing for the parameters object (TypeORM), or only whether a driver
+  integration took the statement over (Knex). The hash is not cryptographic and is not meant to resist
+  anyone who can read the process memory: such a reader can read the seed, and the statements in flight,
+  as well. The mysql2 integration keeps the statement it is timing with the driver's own query object,
+  which the driver holds while the query runs; it is released with that object. Since M3, a query that
+  SQLOrbit drops because collection is suspended, or because the budget of slow and failed queries from
+  unsampled requests is spent, is dropped before its SQL is read; with `alwaysCaptureSlowAndFailed: false`
+  the TypeORM and Knex integrations keep no entry at all for queries of unsampled requests; and the overload
+  monitor's timer runs in the async context of the instance's construction, never in a request's, so it keeps
+  no request reachable. Its status and the new counters hold numbers and fixed labels only. Up to 0.1.0-alpha.1 the
+  statics could also keep the last raw statement (MariaDB and MySQL statements with a non-ASCII
+  character, paged SELECTs with literals, and on Node.js 22 some MySQL SET statements) or the last
+  request URL reachable until the next match anywhere in the process (PRD-07). None of this is a
+  guarantee about memory the garbage collector has not yet reclaimed: until it runs, a heap dump can
+  contain freed strings, and always contains the application's and the driver's own copies. Anyone
+  who can take a heap dump, attach a debugger or run code in the process can read raw data there.
 - **Your application's own logs are out of scope.** For example, NestJS's default exception logging
   prints TypeORM's `QueryFailedError` including the raw SQL and parameter values (observed with
   the example app). SQLOrbit's redaction applies only to what SQLOrbit stores and serves.
@@ -706,8 +1028,8 @@ stores the builder's placeholder SQL instead of mysql2's interpolated text); it 
     login lockout and ends no session. An application that wants to restrict who may reset can deny `POST …/api/reset`
     in `auth.authorize`, which sees the framework's request (method and URL); reads are unaffected. Accepted as
     designed on the technical side (an internal validation record, 6 tests in
-    `f5-reset/`); that disposition is not independent security sign-off and awaits the owner's confirmation
-    (OWNER_DECISIONS.md, item 10).
+    `f5-reset/`); that disposition is not independent security sign-off. The owner accepted it as designed for
+    0.1.0-alpha.1 on December 12, 2026 (OWNER_DECISIONS.md).
   - A build still blocks the event loop once per second while a dashboard is open under traffic
     (P1). Connection-level floods are not SQLOrbit's to stop: put the dashboard behind your
     reverse proxy's limits if it is reachable by many clients.
@@ -782,6 +1104,18 @@ a peer dependency only, so your application's own Sequelize and `uuid` are used.
 calls only `v1()` and `v4()`, without a buffer (checked 2026-10-30), so the affected path is not used.
 The gate reports both entries as notices and does not fail on them.
 
+**semver GHSA-rfgr-cjwv-66j6 (moderate; below the gate threshold).** `semver` 7.0.0 to 7.8.5 can spend
+excessive time parsing a crafted version range (regular-expression denial of service); 7.8.6 fixes it.
+This repository's lockfile resolves `semver` 7.8.5, marked development-only (`devOptional`). It is reached
+through `node-abi` (via `prebuild-install`, used when `better-sqlite3` is installed) and through `fastify`
+and `sequelize`, both development dependencies here. No published `@sqlorbit/*` package depends on it:
+their only runtime dependencies are other `@sqlorbit/*` packages. That does not make it harmless. It
+runs in this repository's development, test and CI tooling, whose inputs were not reviewed for this
+advisory; and an application that uses Sequelize or Fastify installs `semver` through
+them itself, in the version its own lockfile resolves. Exploiting it needs an attacker-controlled range
+string. This repository's lockfile has not been updated to 7.8.6. If your application resolves `semver`
+7.0.0 to 7.8.5, update it in your own lockfile. The gate reports it as a notice and does not fail on it.
+
 ### Peer dependency floors
 
 SQLOrbit's packages have no third-party runtime dependencies. The libraries they instrument are
@@ -792,17 +1126,19 @@ checked 2026-11-01):
 
 | Library | Floor | Excluded below it |
 |---|---|---|
-| mysql2 | 3.22.0 | GHSA-3f6p-5ww8-9rcr (high, < 3.22.0) |
+| mysql2 | 3.25.0 | GHSA-f763-mv98-7rv9 (high, <= 3.24.6, published 2026-12-21); GHSA-3f6p-5ww8-9rcr (high, < 3.22.0) |
 | Sequelize | 6.37.8 | GHSA-6457-6jrx-69cr (high, <= 6.37.7); GHSA-v8fg-2rw7-q452 (critical, Oracle only, < 6.37.4) |
 | MikroORM | 6.6.14 / 7.0.14 | GHSA-gwhv-j974-6fxm, GHSA-qpfv-44f3-qqx6, GHSA-cfw5-68c4-ffqp (LIMITATIONS.md) |
 | Drizzle | 0.45.2 | GHSA-gpj5-g38j-94v9 (high) |
 | Kysely | 0.28.17 / 0.29.0 | GHSA-wmrf-hv6w-mr66, GHSA-8cpq-38p9-67gx, GHSA-fr9j-6mvq-frcv, GHSA-pv5w-4p9q-p3v2 (high, 0.28.0–0.28.16) |
 
 pg, Knex, Prisma, TypeORM, NestJS, reflect-metadata and rxjs have no high or critical advisory in
-their supported ranges. npm does not enforce peer ranges strictly, and the adapters still run with
+their supported ranges (NestJS 10.4.17 to 10.4.22 checked 2026-12-19). npm does not enforce peer ranges strictly, and the adapters still run with
 older mysql2 (from 3.20.0) and Sequelize (from 6.29.0) releases; npm then reports the peer mismatch.
-Moderate advisories inside the ranges, for your own assessment: mysql2 <= 3.23.0 (GHSA-rgwj-5xj2-c3m3,
-decompression of compressed protocol packets), `@nestjs/common` < 11.0.16 (GHSA-cj7v-w2c7-cp7c) and
+**If you use mysql2 3.24.6 or older, upgrade it to 3.25.0 or later**, with or without SQLOrbit. On a server session with the
+`NO_BACKSLASH_ESCAPES` SQL mode (not a default), values passed to `query()` can be read as SQL. SQLOrbit sends no
+statement of its own and neither causes nor prevents this. MikroORM and Prisma's CLI pin affected versions (LIMITATIONS.md).
+Moderate advisories inside the ranges, for your own assessment: `@nestjs/common` < 11.0.16 (GHSA-cj7v-w2c7-cp7c) and
 `@nestjs/core` <= 11.1.17 (GHSA-36xv-jgw5-4q75).
 
 ### Advisories in the application's dependencies
@@ -820,6 +1156,24 @@ version SQLOrbit supports or none; SQLOrbit neither installs nor fixes them:
     match these pre-release-tagged builds, so it reports nothing for them.
   - Recommendation: NestJS 11.2.9 or later, which also pins the patched `multer` 2.5.0 (11.2.6 to 11.2.8
     pin the vulnerable 2.4.0; recommendation updated 2026-11-11, previously "11.2.6 or later").
+- **NestJS 10** (`@sqlorbit/nestjs` from 10.4.17, checked 2026-12-19 with `npm audit` on isolated installs of
+  each release from 10.4.17 to 10.4.22, the last NestJS 10 release):
+  - `@nestjs/platform-express` pins `multer` exactly: 1.4.4-lts.1 (10.4.17), 2.0.0 (10.4.18), 2.0.1
+    (10.4.19) and 2.0.2 (10.4.20 to 10.4.22). Each has high advisories (denial of service), including
+    GHSA-q7qp-rjg7-q26m for the 2.0.x releases. Multer is reached only through file uploads.
+  - It also pins `body-parser` 1.20.3 (10.4.17 to 10.4.21) or 1.20.4 (10.4.22): GHSA-27r3-jxmh-p828
+    (high, < 1.20.9, denial of service through trailing bytes after a compressed request body) and
+    GHSA-v422-hmwv-36x6 (low). NestJS registers body-parser for every application on the Express
+    platform unless it is created with `bodyParser: false`.
+  - 10.4.17 to 10.4.20 pin Express 4.21.2, whose `path-to-regexp` 0.1.12 has GHSA-37ch-88jc-xwx2 (high,
+    regular-expression denial of service with several route parameters); 10.4.21 and 10.4.22 pin
+    Express 4.22.1 (`path-to-regexp` 0.1.13, not affected).
+  - Moderate, for your own assessment: `@nestjs/core` GHSA-36xv-jgw5-4q75 (every 10.x release),
+    `file-type` 20.4.1 through `@nestjs/common` (GHSA-5v7r-6r5c-r473, GHSA-j47w-4g3g-c36v) and `qs`.
+  - No NestJS 10 release pins a patched `multer` or `body-parser`; npm's only proposed fix is a newer
+    NestJS major. Recommendation: NestJS 11.2.9 or later. An application that stays on NestJS 10 has
+    these advisories with or without SQLOrbit: `@sqlorbit/nestjs` installs neither package, uses no
+    upload interceptor and does not change body parsing.
 - **MikroORM 6** pins drivers with high advisories for MySQL/MariaDB (LIMITATIONS.md, "MikroORM").
 
 ### CI dependency gate
@@ -872,10 +1226,32 @@ G1_REVIEWER_HANDOFF.md.
 Everything in this document was written by the development team.
 
 **Assurance for the initial prerelease (EBSA-001, adopted 2026-11-08 on the owner's instruction).**
-- **The policy:** EBSA-001 replaces the independent-human review as a release prerequisite for the first publication only. Its ten evidence gates, E1 to E10, must all be PASS on the release candidate. Critical and High findings must be fixed, and the owner must accept the residual risk by name.
+- **The policy:** EBSA-001 replaces the independent-human review as a release prerequisite for the first publication only, which was 0.1.0-alpha.1. Its ten evidence gates, E1 to E10, must all be PASS on the release candidate. Critical and High findings must be fixed, and the owner must accept the residual risk by name.
 - **What it is not:** an independent review, and none of SQLOrbit's reviews so far has been one.
 - **How SQLOrbit's assurance is described:** "SQLOrbit undergoes automated security testing, database integration testing and AI-assisted adversarial review. Its initial release has not received an independent human security audit."
 - **Claims not made:** independent certification, comprehensive security assurance, or freedom from vulnerabilities (EBSA-001, section 1).
+
+**Assurance for 0.1.0-alpha.2 and later.** No independent human security audit or review has taken place for any version.
+- **What is checked:** each release needs a separate-context AI-assisted assessment of every security property that its
+  changes touch, regression tests, one full CI run on the published commit, a privacy scan, and the owner's signature.
+  Evidence for unchanged code is carried over from earlier assessments. The release tool names the touched properties it can
+  find from the changed files, the dependencies in the lockfile and the build settings. That is a help, not a proof that
+  every effect is found. The owner has to state what it cannot see, such as a new database server version or what a changed
+  compiler setting does to the published code. This replaced the ten evidence gates above.
+- **What was confirmed for 0.1.0-alpha.2, and what was open:** the assessments of 2026-12-25 passed six of the seven
+  properties. The first one passed request attribution, dashboard access, input and output safety, resource limits, and the
+  switch for use outside development. The release checks did not pass in the first two, because the release tool had gaps,
+  and passed in the third after it was corrected.
+- **SQL confidentiality was inconclusive in all three,** and again on 2026-12-26, when an assessor evaluated all saved evidence. No
+  assessor ran the full test matrix for MariaDB and MySQL. The development side ran it and found no statement value in an
+  output; that is its own result, and the last assessor found that it does not establish the wide claim. The owner then
+  narrowed the scope for alpha versions ("SQL confidentiality: protections and assurance"). In that scope, and only there, it
+  passed for the final code on 2026-12-28. Resource limits and request attribution, which had failed in between, passed in the same assessment.
+- **What is not:** SA-02's second-machine and real-nginx checks are not performed. Whether the retired development values
+  were ever live is unknown. One person, the owner, approves a publication; two-person approval is not met.
+- **MariaDB and MySQL character sets:** SQLOrbit does not assume that ASCII means the same in every client character set,
+  because it does not. The assurance for this version is limited to utf8mb4 connections in the named configurations. It rests on
+  tests and code reading, not on a proof.
 
 ## Reporting a vulnerability
 
@@ -901,8 +1277,3 @@ Do not include real credentials or personal data from a live system in the repor
 - Please do not disclose an unresolved vulnerability publicly, or to anyone else, until a fix or
   mitigation is available and the timing of disclosure has been agreed with the maintainer.
 - SQLOrbit is maintained by one person, and no response or remediation time is promised.
-
-The comment at the top of `.github/workflows/release.yml` that describes the split release as prepared but not
-adopted is outdated. The split release was adopted before this release, and publication from the signed release
-binding is enabled by `SPLIT_PUBLICATION_ENABLED` in `scripts/release/release.mjs`, not by that comment. The comment
-will be corrected in the next release, because changing it now would change the reviewed workflow file.

@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 /**
- * Split release: the private release commit R, a public, history-free snapshot S of R's allowlisted files, and a
- * release binding signed by the owner that ties the two together and names the 13 tarballs built from R. Design:
- * the Step 257 RELEASE-BINDING proposal; prototype: the Step 256 consumer verifier. PREPARED, NOT ADOPTED: EBSA-001
- * section 7 still requires the full authorization check on the published commit, so release.mjs refuses to publish
- * from a release binding (SPLIT_PUBLICATION_ENABLED in release.mjs). Everything here verifies; nothing publishes.
+ * Split release: the private release commit R, a public snapshot S of R's allowlisted files, and a
+ * release binding signed by the owner that ties the two together and names the 13 tarballs built from R.
+ * The binding carries the result of the full authorization check on the private
+ * release commit, and release.mjs publishes from a release binding only after verifying it (SPLIT_PUBLICATION_ENABLED
+ * in release.mjs). Everything here verifies; nothing publishes.
  *
  *   node scripts/release/snapshot.mjs select  --commit R --allowlist FILE [--rules-only] [--repo DIR]
  *   node scripts/release/snapshot.mjs export  --commit R --allowlist FILE --out DIR [--with-binding FILE] [--repo DIR]
  *   node scripts/release/snapshot.mjs check   --snapshot DIR --commit R --allowlist FILE [--repo DIR]
- *   node scripts/release/snapshot.mjs binding --commit R --version V --tag alpha --allowlist FILE
+ *   node scripts/release/snapshot.mjs binding --commit R --version V --tag T --allowlist FILE
  *                                             --preflight-report FILE --privacy-report FILE --tarballs DIR --out FILE [--repo DIR]
  *   node scripts/release/snapshot.mjs sign    --binding FILE --key FILE
- *   node scripts/release/snapshot.mjs verify  --snapshot DIR [--expect-version V] [--expect-tag alpha] [--expect-commit SHA]
+ *   node scripts/release/snapshot.mjs verify  --snapshot DIR [--expect-version V] [--expect-tag T] [--expect-commit SHA]
  *                                             [--tarballs DIR] [--rebuilt DIR] [--private-repo DIR --allowlist FILE]
- *                                             [--privacy-report FILE] [--preflight-report FILE] [--signers FILE] [--allow-partial] [--json FILE]
+ *                                             [--privacy-report FILE] [--preflight-report FILE] [--signers FILE] [--public-tip SHA]
+ *                                             [--allow-partial] [--json FILE]
  *
  * - The allowlist (schema sqlorbit-snapshot-allowlist/3; the candidate is scripts/release/public-snapshot.allowlist.json)
  *   pins the exact file list. A substitute publishes a path with the blob of its public variant (SECURITY.md with
@@ -45,33 +46,48 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ALPHA_VERSION, APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, POLICY_PATH, RELEASE_TAG, ReleaseError, SIGNERS_ENV, describe, integrityOf, lockstepProblems, publishOrder,
-  readTarball, releaseProblems, sha256Of, tarballManifest,
+  APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, POLICY_PATH, ReleaseError, SIGNERS_ENV, describe, integrityOf, lockstepProblems, publishOrder,
+  readTarball, releaseProblems, releaseTag, sha256Of, tarballManifest,
 } from './lib.mjs';
-import { DESTINATION_PATH, metadataProblems, parseDestination, releaseDestinationProblems } from './public-repository.mjs';
+import { DESTINATION_PATH, linearHistory, metadataProblems, parseDestination, rawParents, releaseDestinationProblems, verifiedHistoryProblems } from './public-repository.mjs';
+// privacy.mjs imports this module too. The cycle is safe because these names are used only inside functions, never
+// while either module is being evaluated.
+import { SCANNER_PINS, pinnedImageProblem, realScannerProblems } from './privacy.mjs';
 
 /**
- * Step 283 (O-1, PROPOSED, NOT ADOPTED): schema 3 of the binding adds private.authorization, the signed statement of
- * the full authorization check's result on the private release commit; schema 2 of the private preflight report adds
- * the result it is taken from. Bindings and reports of the earlier schemas are refused, never read as passing.
+ * private.authorization of a binding is the signed statement of the full authorization check's result on the private
+ * release commit; the private preflight report has the result it is taken from. A binding also names, for each mandatory
+ * scanner, the runtime it ran in and the immutable identity of its image, so that B11 can require the pinned Docker
+ * scanners publicly. Schema 5 names the release policy by digest instead of a gate list and an amendment. Bindings and
+ * reports of earlier schemas are refused, never read as passing: a published release is verified with the tooling of its
+ * own release tree, not with this one.
  */
-export const BINDING_SCHEMA = 'sqlorbit-release-binding/3';
-export const PREFLIGHT_SCHEMA = 'sqlorbit-private-preflight/2';
-/** The amendment that permits a split release (EBSA-001 section 7a, PROPOSED, NOT ADOPTED), as a binding names it. */
-export const SPLIT_AMENDMENT_ID = 'A2';
+export const BINDING_SCHEMA = 'sqlorbit-release-binding/5';
+export const PREFLIGHT_SCHEMA = 'sqlorbit-private-preflight/3';
 /** The fields of the private preflight report's authorization result, in order. */
-export const AUTHORIZATION_REPORT_KEYS = Object.freeze(['function', 'result', 'problems', 'gates', 'policySha256', 'approvalManifestSha256', 'amendment']);
+export const AUTHORIZATION_REPORT_KEYS = Object.freeze(['function', 'result', 'problems', 'gates', 'policySha256', 'approvalManifestSha256']);
 /** The privacy gate (privacy.mjs): its report schema, and the scanners whose completed runs a binding needs, in order. */
 export const PRIVACY_REPORT_SCHEMA = 'sqlorbit-privacy-report/1';
 export const MANDATORY_SCANNERS = Object.freeze(['gate', 'gitleaks', 'trufflehog']);
-/** The privacy gate's rule for the private repository's name: never excepted in a split release (Step 283, rule 9). */
+/** The fields of each scanner entry of a binding's privacy summary (schema 4), in this order. */
+export const BOUND_SCANNER_FIELDS = Object.freeze(['name', 'version', 'status', 'runtime', 'image', 'imageId']);
+/**
+ * The one release whose snapshot commit has no parent. Every later snapshot commit has exactly one: the tip of the public
+ * main, recorded with its ancestry in the published public-repository.json, which the signed binding covers.
+ */
+export const FIRST_PUBLIC_RELEASE = '0.1.0-alpha.1';
+/** The runtime the gate's own rules record (privacy.mjs); the external scanners must have run in the docker runtime. */
+export const GATE_RUNTIME = 'node';
+export const SCANNER_RUNTIME = 'docker';
+/** The targets each external scanner must have completed for a binding: the exported snapshot and the tarballs. */
+export const SCANNED_TARGETS = Object.freeze(['snapshot', 'tarballs']);
+/** The privacy gate's rule for the private repository's name: never excepted in a split release. */
 export const PRIVATE_REPOSITORY_RULE = 'private-repository';
 export const NAMESPACE = 'sqlorbit-release-binding';
 /** The only directory of the release repository that is not part of the snapshot: the binding and its signature. */
 export const BINDING_DIR = 'release-binding/';
 export const BINDING_PATH = `${BINDING_DIR}binding.json`;
 export const SIGNATURE_PATH = `${BINDING_PATH}.sig`;
-export const CRITERIA_PATH = 'RELEASE_CRITERIA.md';
 export const LOCKFILE_PATH = 'package-lock.json';
 /** A published Markdown file with this line is not ready for release (the public SECURITY.md before G12 route (b), D-9). */
 export const NOT_READY = /^\*\*Status: NOT READY\b/m;
@@ -80,7 +96,7 @@ export const NOT_READY = /^\*\*Status: NOT READY\b/m;
 export const PENDING_CHECKS = Object.freeze([
   ['public-repository', 'the release repository is public (npm provenance needs it)'],
   ['published-commit-on-main', 'the published snapshot commit is on main of the release repository'],
-  ['ci-on-published-commit', 'G13: a successful ci.yml run on GitHub-hosted runners for exactly the published snapshot commit'],
+  ['ci-on-published-commit', 'a successful ci.yml run on GitHub-hosted runners for exactly the published snapshot commit'],
   ['hosted-rebuild', 'the tarballs built on a GitHub-hosted runner from the published snapshot commit equal the bound sha256 and integrity values'],
   ['provenance', 'npm provenance of each package names the published snapshot commit and release.yml of the release repository'],
   ['registry-integrity', 'after publication, the registry integrity of each package equals the bound value'],
@@ -92,7 +108,7 @@ export const LIMITATIONS = Object.freeze([
   "The private half of the binding (release commit and tree, approval, policy and preflight digests) is the signer's statement. It cannot be checked without access to the private repository; --private-repo checks it for those who have that access.",
   'Reproducibility shows that the tarballs follow from the published source with the toolchain used. A toolchain or dependency compromised in both builds would reproduce itself.',
   "A passing privacy gate shows only that its rules, Gitleaks and TruffleHog found nothing in this snapshot and these tarballs that the bound exceptions do not name. Scanners miss secrets, and the private references the gate used are the signer's statement.",
-  "The authorization statement (private.authorization) is the signer's statement that the full EBSA-001 authorization check passed on the private release commit, gates E1 to E10 included, under the adopted split-release amendment. The evidence it rests on is private and owner-attested. It is not an independent review, and no independent human security audit took place.",
+  "The authorization statement (private.authorization) is the signer's statement that the full authorization check passed on the private release commit under the release policy whose SHA-256 the binding names. The evidence it rests on is private and owner-attested. It is not an independent review, and no independent human security audit took place.",
 ]);
 
 const SHA1 = /^[0-9a-f]{40}$/;
@@ -517,8 +533,14 @@ function packageSetProblems(manifests, version) {
  * Every reason a privacy report is not evidence for a binding of `commit`: it must be the canonical report of the gate
  * with the result PASS, for exactly this snapshot tree, allowlist and pack output, with a private reference file, every
  * mandatory scanner completed, no problem, no stale exception and no open finding. Returns { problems, report }.
+ *
+ * R2-01: it must also be evidence that the real scanners ran (privacy.mjs realScannerProblems): the gate's rules in
+ * their own runtime, and Gitleaks and TruffleHog in the docker runtime from the images SCANNER_PINS names, each over
+ * both the snapshot and the tarballs with bytes scanned. A PASS from `--scanners local` (unpinned executables), from
+ * stand-in scanners or with a scanner skipped is a supported local check, never evidence for a binding. What the
+ * report records is the gate's statement of what ran; it is not proof that it ran (LIMITATIONS).
  */
-export function privacyEvidenceProblems(bytes, { commit, tree, allowlistSha256, releaseManifestSha256 }) {
+export function privacyEvidenceProblems(bytes, { commit, tree, allowlistSha256, releaseManifestSha256, pins = SCANNER_PINS }) {
   let r;
   try {
     r = JSON.parse(Buffer.from(bytes).toString('utf8'));
@@ -538,12 +560,28 @@ export function privacyEvidenceProblems(bytes, { commit, tree, allowlistSha256, 
   const scanners = Array.isArray(r.scanners) ? r.scanners : [];
   if (scanners.map((s) => s?.name).join() !== MANDATORY_SCANNERS.join()) p.push(`the privacy report must list exactly the scanners ${MANDATORY_SCANNERS.join(', ')}`);
   for (const s of scanners) if (s?.status !== 'completed') p.push(`scanner ${s?.name} is ${s?.status}, not completed: missing scanner evidence is never a pass`);
+  // R2-01: the real, pinned scanners, not a local or stand-in run, over exactly the snapshot and the tarballs.
+  for (const problem of realScannerProblems(r, pins)) p.push(`not real-scanner evidence: ${problem}`);
+  const gate = scanners.find((s) => s?.name === 'gate');
+  if (gate && (gate.runtime !== GATE_RUNTIME || (gate.image ?? null) !== null || (gate.imageId ?? null) !== null)) {
+    p.push(`not real-scanner evidence: the gate's rules ran in the ${JSON.stringify(gate.runtime)} runtime${gate.image || gate.imageId ? ' with an image' : ''}, not ${GATE_RUNTIME} with no image`);
+  }
+  for (const s of scanners) {
+    if (!isObject(s) || s.name === 'gate') continue;
+    const labels = (Array.isArray(s.targets) ? s.targets : []).map((t) => t?.target);
+    // Compared label by label, each a string: one label "snapshot,tarballs" or a nested array is not two targets.
+    const sorted = [...labels].sort();
+    const expected = [...SCANNED_TARGETS].sort();
+    if (sorted.length !== expected.length || sorted.some((l, i) => typeof l !== 'string' || l !== expected[i])) {
+      p.push(`not real-scanner evidence: ${s.name} scanned ${labels.join(', ') || 'nothing'}, not exactly ${SCANNED_TARGETS.join(' and ')}`);
+    }
+  }
   const findings = Array.isArray(r.findings) ? r.findings : null;
   if (!findings) p.push('the privacy report has no findings list');
   else {
     const open = findings.filter((f) => !isObject(f) || typeof f.exception !== 'string' || !f.exception);
     if (open.length) p.push(`the privacy report has ${open.length} open finding(s)`);
-    // Step 283 (O-1, PROPOSED, NOT ADOPTED; split-release amendment rule 9): no private repository identifier is
+    // No private repository identifier is
     // published, so for a split release no exception can allow one. Excepted or not, such a finding makes no binding.
     const repository = findings.filter((f) => isObject(f) && f.rule === PRIVATE_REPOSITORY_RULE);
     if (repository.length) p.push(`the privacy report has ${repository.length} ${PRIVATE_REPOSITORY_RULE} finding(s): a split release publishes no private repository identifier, and no exception can allow one`);
@@ -555,6 +593,36 @@ export function privacyEvidenceProblems(bytes, { commit, tree, allowlistSha256, 
   return { problems: p, report: r };
 }
 
+/**
+ * R2-01, for B11: every reason the bound scanner entries (schema 4) do not show the real, pinned scanners. The gate's
+ * rules ran in their own runtime with no image; Gitleaks and TruffleHog ran in the docker runtime, from the image
+ * `pins` names, identified by its pinned image ID or registry digest, never by a tag alone. Public: it reads only the
+ * signed binding and the pins of this tree. Like the rest of the binding it is the signer's statement of what ran.
+ */
+export function boundScannerProblems(scanners, pins = SCANNER_PINS) {
+  const p = [];
+  const list = Array.isArray(scanners) ? scanners : [];
+  for (const name of MANDATORY_SCANNERS) {
+    const s = list.find((x) => isObject(x) && x.name === name);
+    if (!s) {
+      p.push(`${name} is not bound`);
+      continue;
+    }
+    if (name === 'gate') {
+      if (s.runtime !== GATE_RUNTIME || s.image !== null || s.imageId !== null) p.push(`the gate is bound with the runtime ${JSON.stringify(s.runtime)}, image ${JSON.stringify(s.image)} and image ID ${JSON.stringify(s.imageId)}, not its own rules (${GATE_RUNTIME}, no image)`);
+      continue;
+    }
+    if (s.runtime !== SCANNER_RUNTIME) {
+      p.push(`${name} ran in the ${JSON.stringify(s.runtime)} runtime, not from its pinned ${SCANNER_RUNTIME} image: a local or stand-in scanner is not the required real scanner`);
+      continue;
+    }
+    if (s.image !== pins[name]?.image) p.push(`${name} ran ${JSON.stringify(s.image)}, not ${pins[name]?.image}`);
+    const problem = pinnedImageProblem(name, s.imageId, pins);
+    if (problem) p.push(`${name}: ${problem}`);
+  }
+  return p;
+}
+
 /** The summary of a passing privacy report that the binding carries (B11). */
 function privacySummary(bytes, r) {
   return {
@@ -564,43 +632,9 @@ function privacySummary(bytes, r) {
     releaseManifestSha256: r.tarballs.releaseManifestSha256,
     referencesSha256: r.references.sha256,
     exceptionsSha256: r.exceptions?.sha256 ?? null,
-    scanners: r.scanners.map((s) => ({ name: s.name, version: String(s.version), status: s.status })),
+    scanners: r.scanners.map((s) => ({ name: s.name, version: String(s.version), status: s.status, runtime: s.runtime, image: s.image ?? null, imageId: s.imageId ?? null })),
     findings: { total: r.summary.findings, excepted: r.summary.excepted, open: r.summary.open },
   };
-}
-
-/**
- * The approved candidate that the approval manifest `approval` (its bytes) of release commit `commit` names, as the
- * binding records it. approval.candidate is exactly { "commit": "<40-character SHA>" }, the form the full authorization
- * check requires (approval.candidate.commit). That SHA must be a commit of `repo`, an ancestor of `commit` other than
- * `commit` itself, and the commit the owner approved (approval.owner.candidateApproval.commit). Only that field is read,
- * in that form: a plain string, an object with other fields, or anything else is refused, and nothing is read in its
- * place. Returns { candidate, problems }; candidate is null whenever there is a problem.
- */
-export function bindingCandidate({ repo, commit, approval }) {
-  let manifest;
-  try {
-    manifest = JSON.parse(Buffer.from(approval).toString('utf8'));
-  } catch {
-    return { candidate: null, problems: [`${APPROVAL_PATH} is not valid JSON`] };
-  }
-  const c = isObject(manifest) ? manifest.candidate : undefined;
-  const ok = (args) => {
-    try {
-      run(repo, args);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  let problem = null;
-  if (!isObject(c) || Object.keys(c).join() !== 'commit') problem = `${APPROVAL_PATH} names no candidate commit: approval.candidate must be exactly { "commit": "<40-character SHA>" }`;
-  else if (typeof c.commit !== 'string' || !SHA1.test(c.commit)) problem = `${APPROVAL_PATH}: approval.candidate.commit must be a full 40-character lowercase SHA`;
-  else if (c.commit === commit) problem = `${APPROVAL_PATH}: approval.candidate.commit is the release commit itself, not the approved candidate it follows`;
-  else if (!ok(['cat-file', '-e', `${c.commit}^{commit}`])) problem = `${APPROVAL_PATH}: approval.candidate.commit ${c.commit} is not a commit in this repository`;
-  else if (!ok(['merge-base', '--is-ancestor', c.commit, commit])) problem = `${APPROVAL_PATH}: approval.candidate.commit ${c.commit} is not an ancestor of the release commit ${commit}`;
-  else if (manifest.owner?.candidateApproval?.commit !== c.commit) problem = `${APPROVAL_PATH}: approval.candidate.commit ${c.commit} is not the candidate the owner approved (approval.owner.candidateApproval.commit)`;
-  return problem ? { candidate: null, problems: [problem] } : { candidate: c.commit, problems: [] };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -639,21 +673,13 @@ export function createBinding({ repo, commit, version, tag, allowlist, preflight
   };
   const approval = blobAt(APPROVAL_PATH);
   const policy = blobAt(POLICY_PATH);
-  const criteria = blobAt(CRITERIA_PATH);
   const lockfile = blobAt(LOCKFILE_PATH);
   if (!approval) problems.push(`${APPROVAL_PATH} is not in ${commit}`);
   if (!policy) problems.push(`${POLICY_PATH} is not in ${commit}`);
-  if (!criteria) problems.push(`${CRITERIA_PATH} is not in ${commit}`);
   if (!lockfile) problems.push(`${LOCKFILE_PATH} is not in ${commit}`);
-  let candidate = null;
-  if (approval) {
-    const read = bindingCandidate({ repo, commit, approval });
-    candidate = read.candidate;
-    problems.push(...read.problems);
-  }
 
-  // The full authorization check's result on this commit, as the private preflight recorded it (Step 283, O-1). Every
-  // digest is compared with the release commit's own blobs, and the amendment with the policy text that names it.
+  // The full authorization check's result on this commit, as the private preflight recorded it. Every digest is compared
+  // with the release commit's own blobs.
   let authorization = null;
   if (report) {
     const auth = report.authorization;
@@ -666,17 +692,9 @@ export function createBinding({ repo, commit, version, tag, allowlist, preflight
       if (JSON.stringify(auth.gates) !== JSON.stringify(GATES)) ap.push(`the private preflight report's authorization result must name exactly the gates ${GATES.join(', ')}`);
       if (!policy || auth.policySha256 !== sha256Of(policy)) ap.push('the authorization result was not made with the policy text of this commit');
       if (!approval || auth.approvalManifestSha256 !== sha256Of(approval)) ap.push('the authorization result was not made with the approval manifest of this commit');
-      const am = auth.amendment;
-      if (!isObject(am) || Object.keys(am).join() !== 'id,path,sha256' || am.id !== SPLIT_AMENDMENT_ID || !SHA256.test(am.sha256 ?? '') || !isSafePath(am.path)) {
-        ap.push(`the private preflight report does not record the split-release amendment ${SPLIT_AMENDMENT_ID} as adopted: no split release without it`);
-      } else {
-        const text = blobAt(am.path);
-        if (!text || sha256Of(text) !== am.sha256) ap.push(`the split-release amendment ${SPLIT_AMENDMENT_ID} recorded by the private preflight is not the text in this commit`);
-        else if (!policy || !policy.toString('utf8').includes(am.path) || !policy.toString('utf8').includes(am.sha256)) ap.push(`the policy text of this commit does not name the split-release amendment ${SPLIT_AMENDMENT_ID} and its SHA-256`);
-      }
     }
     problems.push(...ap);
-    if (!ap.length) authorization = { function: auth.function, result: auth.result, gates: [...auth.gates], amendment: { id: auth.amendment.id, sha256: auth.amendment.sha256 } };
+    if (!ap.length) authorization = { function: auth.function, result: auth.result, gates: [...auth.gates] };
   }
 
   let pack = null;
@@ -710,6 +728,7 @@ export function createBinding({ repo, commit, version, tag, allowlist, preflight
     try {
       const destination = parseDestination(dest);
       problems.push(...releaseDestinationProblems(destination));
+      if (version !== FIRST_PUBLIC_RELEASE) problems.push(...verifiedHistoryProblems(destination, version));
       problems.push(...metadataProblems(destination, files.filter((f) => PACKAGE_MANIFEST.test(f.path)).map((f) => ({ path: f.path, manifest: JSON.parse(blobs.get(f.blob).toString('utf8')) }))));
     } catch (e) {
       problems.push(e.message);
@@ -749,10 +768,8 @@ export function createBinding({ repo, commit, version, tag, allowlist, preflight
     private: {
       releaseCommit: commit,
       releaseTree: tree,
-      candidate,
       approvalManifestSha256: sha256Of(approval),
       policySha256: sha256Of(policy),
-      releaseCriteriaSha256: sha256Of(criteria),
       preflightReportSha256: sha256Of(Buffer.from(preflightReport)),
       authorization,
     },
@@ -789,19 +806,14 @@ export function bindingProblems(b) {
   const p = [];
   if (!keys(b, 'binding', ['schema', 'version', 'tag', 'private', 'snapshot', 'packages', 'build', 'privacy', 'pending', 'limitations'], p)) return p;
   if (b.schema !== BINDING_SCHEMA) p.push(`schema is ${JSON.stringify(b.schema)}, not ${BINDING_SCHEMA}`);
-  if (!ALPHA_VERSION.test(b.version ?? '')) p.push(`version ${b.version} is not X.Y.Z-alpha.N`);
-  if (b.tag !== RELEASE_TAG) p.push(`tag ${b.tag} is not "${RELEASE_TAG}"`);
-  if (keys(b.private, 'private', ['releaseCommit', 'releaseTree', 'candidate', 'approvalManifestSha256', 'policySha256', 'releaseCriteriaSha256', 'preflightReportSha256', 'authorization'], p)) {
-    for (const k of ['releaseCommit', 'releaseTree', 'candidate']) if (!SHA1.test(b.private[k] ?? '')) p.push(`private.${k} must be 40 hex digits`);
-    for (const k of ['approvalManifestSha256', 'policySha256', 'releaseCriteriaSha256', 'preflightReportSha256']) if (!SHA256.test(b.private[k] ?? '')) p.push(`private.${k} must be 64 hex digits`);
+  p.push(...releaseProblems(b));
+  if (keys(b.private, 'private', ['releaseCommit', 'releaseTree', 'approvalManifestSha256', 'policySha256', 'preflightReportSha256', 'authorization'], p)) {
+    for (const k of ['releaseCommit', 'releaseTree']) if (!SHA1.test(b.private[k] ?? '')) p.push(`private.${k} must be 40 hex digits`);
+    for (const k of ['approvalManifestSha256', 'policySha256', 'preflightReportSha256']) if (!SHA256.test(b.private[k] ?? '')) p.push(`private.${k} must be 64 hex digits`);
     const a = b.private.authorization;
-    if (keys(a, 'private.authorization', ['function', 'result', 'gates', 'amendment'], p)) {
+    if (keys(a, 'private.authorization', ['function', 'result', 'gates'], p)) {
       for (const k of ['function', 'result']) if (typeof a[k] !== 'string' || !a[k]) p.push(`private.authorization.${k} must be a non-empty string`);
       if (!Array.isArray(a.gates) || a.gates.some((g) => typeof g !== 'string')) p.push('private.authorization.gates must be a list of gate names');
-      if (keys(a.amendment, 'private.authorization.amendment', ['id', 'sha256'], p)) {
-        if (typeof a.amendment.id !== 'string' || !a.amendment.id) p.push('private.authorization.amendment.id must be a non-empty string');
-        if (!SHA256.test(a.amendment.sha256 ?? '')) p.push('private.authorization.amendment.sha256 must be 64 hex digits');
-      }
     }
   }
   if (keys(b.snapshot, 'snapshot', ['allowlistSha256', 'tree', 'excluded', 'files'], p)) {
@@ -849,7 +861,10 @@ export function bindingProblems(b) {
     const scanners = Array.isArray(v.scanners) ? v.scanners : [];
     if (!scanners.length) p.push('privacy.scanners lists no scanner');
     for (const s of scanners) {
-      if (!isObject(s) || Object.keys(s).join() !== 'name,version,status' || ['name', 'version', 'status'].some((k) => typeof s[k] !== 'string' || !s[k])) p.push(`privacy scanner entry ${JSON.stringify(s?.name)} is malformed`);
+      if (
+        !isObject(s) || Object.keys(s).join() !== BOUND_SCANNER_FIELDS.join() || ['name', 'version', 'status', 'runtime'].some((k) => typeof s[k] !== 'string' || !s[k])
+        || ['image', 'imageId'].some((k) => s[k] !== null && (typeof s[k] !== 'string' || !s[k]))
+      ) p.push(`privacy scanner entry ${JSON.stringify(s?.name)} is malformed: it must have exactly the fields ${BOUND_SCANNER_FIELDS.join(', ')}`);
     }
     if (keys(v.findings, 'privacy.findings', ['total', 'excepted', 'open'], p)) for (const k of ['total', 'excepted', 'open']) if (!Number.isSafeInteger(v.findings[k]) || v.findings[k] < 0) p.push(`privacy.findings.${k} must be a count`);
   }
@@ -960,12 +975,12 @@ function rebuildDifference(boundBytes, rebuiltBytes) {
 }
 
 /** The checks that need private material (the private repository, the privacy report, the private preflight report). */
-export const PRIVATE_CHECKS = Object.freeze(['B10', 'B12', 'B14']);
+export const PRIVATE_CHECKS = Object.freeze(['B10', 'B12', 'B14', 'B16']);
 /**
- * Step 283 (O-1, PROPOSED, NOT ADOPTED): every check the publish step of a split release needs, each PASS. NOT RUN is
+ * Every check the publish step of a public release repository needs, each PASS. NOT RUN is
  * never enough: the publish step gives the tarballs it publishes (B8) and its hosted build of them (B9).
  */
-export const PUBLICATION_CHECKS = Object.freeze(['R0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B11', 'B13']);
+export const PUBLICATION_CHECKS = Object.freeze(['R0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B11', 'B13', 'B15']);
 
 /**
  * Why a verification result does not permit publishing from a release binding: a check of PUBLICATION_CHECKS that is
@@ -993,7 +1008,7 @@ export function splitPublicationProblems(result) {
  * tarballs to compare (as downloaded, or as about to be published); `privateRepo` with `allowlist` checks the
  * private half of the binding, for those with access to the private repository.
  */
-export function verifyRelease({ snapshot, signers, expectVersion, expectTag = RELEASE_TAG, expectCommit, tarballs, rebuilt, privateRepo, allowlist, privacyReport, preflightReport }) {
+export function verifyRelease({ snapshot, signers, expectVersion, expectTag = releaseTag(expectVersion), expectCommit, tarballs, rebuilt, privateRepo, allowlist, privacyReport, preflightReport, publicTip }) {
   const checks = [];
   const check = (id, cls, name, fn) => {
     let r;
@@ -1156,7 +1171,6 @@ export function verifyRelease({ snapshot, signers, expectVersion, expectTag = RE
       };
       if (digest(APPROVAL_PATH) !== binding.private.approvalManifestSha256) p.push(`${APPROVAL_PATH} differs`);
       if (digest(POLICY_PATH) !== binding.private.policySha256) p.push(`${POLICY_PATH} differs`);
-      if (digest(CRITERIA_PATH) !== binding.private.releaseCriteriaSha256) p.push(`${CRITERIA_PATH} differs`);
       if (digest(LOCKFILE_PATH) !== binding.build.lockfileSha256) p.push(`${LOCKFILE_PATH} differs`);
       if (!p.length) {
         const { files: selected } = selectSnapshot({ repo: privateRepo, commit: r, allowlist });
@@ -1171,11 +1185,12 @@ export function verifyRelease({ snapshot, signers, expectVersion, expectTag = RE
       if (v.result !== 'PASS') p.push(`the bound privacy result is ${v.result}, not PASS`);
       if (v.scanners.map((s) => s.name).join() !== MANDATORY_SCANNERS.join()) p.push(`the bound scanners are ${v.scanners.map((s) => s.name).join(', ')}, not ${MANDATORY_SCANNERS.join(', ')}`);
       for (const s of v.scanners) if (s.status !== 'completed') p.push(`${s.name} is ${s.status}: missing scanner evidence is not a pass`);
+      p.push(...boundScannerProblems(v.scanners));
       if (v.findings.open !== 0 || v.findings.total !== v.findings.excepted) p.push(`${v.findings.open} open finding(s) of ${v.findings.total}, ${v.findings.excepted} excepted`);
       if (v.findings.excepted > 0 && v.exceptionsSha256 === null) p.push('findings are excepted without an exception file');
       if (v.snapshotTree !== binding.snapshot.tree) p.push(`the privacy gate scanned the snapshot tree ${v.snapshotTree}, not the bound ${binding.snapshot.tree}`);
       if (v.releaseManifestSha256 !== binding.build.releaseManifestSha256) p.push('the privacy gate scanned other tarballs than the bound ones');
-      return { ok: !p.length, detail: p.join('; ') || `PASS (${v.scanners.map((s) => `${s.name} ${s.version}`).join(', ')}); ${v.findings.total} finding(s), all named by ${v.exceptionsSha256 ? `the exception file ${v.exceptionsSha256.slice(0, 12)}` : 'no exception file'}` };
+      return { ok: !p.length, detail: p.join('; ') || `PASS (${v.scanners.map((s) => `${s.name} ${s.version}${s.imageId ? ` ${s.runtime} ${s.imageId.slice(0, 19)}` : ''}`).join(', ')}); ${v.findings.total} finding(s), all named by ${v.exceptionsSha256 ? `the exception file ${v.exceptionsSha256.slice(0, 12)}` : 'no exception file'}` };
     });
 
     check('B12', 'privacy', 'the privacy report is the bound one and is evidence for this binding (needs the private report)', () => {
@@ -1187,16 +1202,15 @@ export function verifyRelease({ snapshot, signers, expectVersion, expectTag = RE
       return { ok: !problems.length, detail: problems.slice(0, 6).join('; ') || 'the bound report, PASS, for this commit, snapshot, allowlist and tarballs' };
     });
 
-    // Step 283 (O-1, PROPOSED, NOT ADOPTED). The signer's statement that the full check passed on the private release
-    // commit under the adopted split-release amendment: anything else is refused. Public: it reads only the binding.
-    check('B13', 'authorization', `signed authorization statement: ${AUTHORIZATION_FUNCTION}() PASS on the private release commit, gates ${GATES[0]} to ${GATES.at(-1)}, under amendment ${SPLIT_AMENDMENT_ID}`, () => {
+    // The signer's statement that the full check passed on the private release commit: anything else is refused.
+    // Public: it reads only the binding.
+    check('B13', 'authorization', `signed authorization statement: ${AUTHORIZATION_FUNCTION}() PASS on the private release commit (${GATES.join(', ')})`, () => {
       const a = binding.private.authorization;
       const p = [];
       if (a.function !== AUTHORIZATION_FUNCTION) p.push(`the bound authorization result is from ${a.function}, not ${AUTHORIZATION_FUNCTION}()`);
       if (a.result !== 'PASS') p.push(`the bound authorization result is ${a.result}, not PASS`);
       if (JSON.stringify(a.gates) !== JSON.stringify(GATES)) p.push(`the bound authorization result names the gates ${a.gates.join(', ') || 'none'}, not exactly ${GATES.join(', ')}`);
-      if (a.amendment.id !== SPLIT_AMENDMENT_ID) p.push(`the bound authorization names the amendment ${a.amendment.id}, not the split-release amendment ${SPLIT_AMENDMENT_ID}`);
-      return { ok: !p.length, detail: p.join('; ') || `PASS on ${binding.private.releaseCommit} (report sha256 ${binding.private.preflightReportSha256.slice(0, 12)}, amendment ${a.amendment.id} sha256 ${a.amendment.sha256.slice(0, 12)}): the signer's statement` };
+      return { ok: !p.length, detail: p.join('; ') || `PASS on ${binding.private.releaseCommit} (report sha256 ${binding.private.preflightReportSha256.slice(0, 12)}, policy sha256 ${binding.private.policySha256.slice(0, 12)}): the signer's statement` };
     });
 
     check('B14', 'authorization', 'the private preflight report is the bound one and records that result for this release commit (needs the private report)', () => {
@@ -1218,15 +1232,38 @@ export function verifyRelease({ snapshot, signers, expectVersion, expectTag = RE
         if (!isObject(a) || a.function !== binding.private.authorization.function || a.result !== 'PASS' || a.problems !== 0 || JSON.stringify(a.gates) !== JSON.stringify(binding.private.authorization.gates)) p.push("the report's authorization result is not the bound PASS");
         else {
           if (a.policySha256 !== binding.private.policySha256 || a.approvalManifestSha256 !== binding.private.approvalManifestSha256) p.push("the report's authorization result was made with another policy text or approval manifest");
-          if (!isObject(a.amendment) || a.amendment.id !== binding.private.authorization.amendment.id || a.amendment.sha256 !== binding.private.authorization.amendment.sha256) p.push('the report records another amendment');
         }
       }
-      return { ok: !p.length, detail: p.join('; ') || 'the bound report: the full check passed on this release commit, with the bound policy, approval and amendment' };
+      return { ok: !p.length, detail: p.join('; ') || 'the bound report: the full check passed on this release commit, with the bound policy and approval' };
+    });
+
+    // The first public release started the public history; every later one continues it. The record is a bound file.
+    check('B15', 'history', 'public parent and ancestry: exactly the recorded public history, or no parent for the first public release', () => {
+      const parents = rawParents(snapshot, head);
+      if (binding.version === FIRST_PUBLIC_RELEASE) return { ok: !parents.length && publicTip === undefined, detail: parents.length ? `${head} has ${parents.length} parent(s), but ${binding.version} started the public history and has none` : publicTip !== undefined ? 'a public tip was given for a release without a parent' : 'no parent' };
+      const e = committed.find((x) => x.path === DESTINATION_PATH);
+      if (!e) return { ok: false, detail: `${DESTINATION_PATH} is not in the committed snapshot` };
+      const destination = parseDestination(readBlobs(snapshot, [e.blob]).get(e.blob));
+      const p = verifiedHistoryProblems(destination, binding.version);
+      if (p.length) return { ok: false, detail: p.join('; ') };
+      const { parent, ancestors } = destination.history;
+      if (parents.length !== 1 || parents[0] !== parent) return { ok: false, detail: `${head} has the parent(s) ${parents.join(', ') || 'none'}, not exactly ${parent}` };
+      if (publicTip !== undefined && publicTip !== parent) return { ok: false, detail: `the tip of the public main is ${publicTip}, not the recorded parent ${parent}: this is no fast-forward of it` };
+      const actual = linearHistory(snapshot, parent);
+      if (actual.join() !== ancestors.join()) return { ok: false, detail: `the ancestry of ${parent} (${actual.length} commit(s)) is not the recorded one (${ancestors.length})` };
+      return { ok: true, detail: `one parent ${parent}, ${ancestors.length} public ancestor(s) down to ${ancestors.at(-1)}, as recorded` };
+    });
+
+    check('B16', 'history', 'no commit or tag object of this checkout is in the private repository (needs the private repository)', () => {
+      if (!privateRepo) return { skipped: true, detail: 'no --private-repo: not compared' };
+      const objects = gitIn(['cat-file', '--batch-all-objects', '--batch-check=%(objecttype) %(objectname)']).split('\n').filter((l) => /^(commit|tag) /.test(l)).map((l) => l.split(' ')[1]);
+      const found = run(privateRepo, ['cat-file', '--batch-check=%(objecttype) %(objectname)'], { input: `${objects.join('\n')}\n` }).split('\n').filter((l) => /^(commit|tag) [0-9a-f]{40}$/.test(l));
+      return { ok: objects.length > 0 && !found.length, detail: found.length ? `${found.length} object(s) of the private repository are in this checkout, first ${found[0].split(' ')[1]}` : `${objects.length} commit and tag object(s), none of them private` };
     });
   }
 
   const failed = checks.filter((c) => c.state === 'FAIL');
-  // B10, B12 and B14 need private material: not running them does not make a public verification partial.
+  // B10, B12, B14 and B16 need private material: not running them does not make a public verification partial.
   const notRun = checks.filter((c) => c.state === 'NOT RUN' && !PRIVATE_CHECKS.includes(c.id)).map((c) => c.id);
   const result = failed.length || !formOk ? 'REJECTED' : notRun.length ? `VERIFIED-PARTIAL (not run: ${notRun.join(', ')})` : 'VERIFIED';
   return {
@@ -1310,7 +1347,7 @@ function main() {
         snapshot: resolve(o.snapshot),
         signers: o.signers ? readFileSync(o.signers, 'utf8') : process.env[SIGNERS_ENV],
         expectVersion: o['expect-version'],
-        expectTag: o['expect-tag'] ?? RELEASE_TAG,
+        expectTag: o['expect-tag'] ?? releaseTag(o['expect-version']),
         expectCommit: o['expect-commit'],
         tarballs: o.tarballs ? resolve(o.tarballs) : undefined,
         rebuilt: o.rebuilt ? resolve(o.rebuilt) : undefined,
@@ -1318,6 +1355,7 @@ function main() {
         allowlist: o.allowlist ? readFileSync(o.allowlist) : undefined,
         privacyReport: o['privacy-report'] ? readFileSync(o['privacy-report']) : undefined,
         preflightReport: o['preflight-report'] ? readFileSync(o['preflight-report']) : undefined,
+        publicTip: o['public-tip'],
       });
       for (const c of r.checks) console.log(`${c.state.padEnd(7)} ${c.id.padEnd(3)} [${c.class}] ${c.name}${c.detail ? ` -- ${c.detail}` : ''}`);
       for (const p of r.pending) console.log(`PENDING ${p.id}: ${p.check}`);

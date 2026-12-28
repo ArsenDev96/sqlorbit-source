@@ -5,6 +5,7 @@ import {
   DashboardHandler,
   ERROR_CATEGORIES,
   SQLOrbit,
+  SQLOrbitConfigError,
   classifyError,
   dialectForEngine,
   errorKind,
@@ -50,6 +51,10 @@ const req = (route: DashboardRoute, param?: string): DashboardRequest => ({
   headers: { host: 'localhost:3000', authorization: `Bearer ${TOKEN}` },
   ...(param === undefined ? {} : { param }),
 });
+
+/** Wraps a value in a Proxy that notes every trap that runs. */
+const spyProxy = (ran: string[]) => (target: object): object =>
+  new Proxy(target, new Proxy({}, { get: (_t, trap) => (...args: [never]) => (ran.push(String(trap)), (Reflect as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[trap]!(...args)) }));
 
 /**
  * Serializes every observable output: record() return values, stored events, snapshot, every fingerprint's details,
@@ -358,15 +363,19 @@ describe('F-3: custom classifiers and engine labels', () => {
 describe('F-4: internal logging is fixed text', () => {
   it('record() failures log a fixed line without the exception text, once', () => {
     const { lens, cap } = lensWith();
-    const trap = new Proxy({}, { ownKeys() { throw new Error('parameter trap marker_param_value'); } });
-    // Successful statement: the parameter object cannot be counted, record() fails internally.
-    assert.equal(lens.record({ sql: 'SELECT 1', parameters: trap, engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, context: null }), undefined);
-    assert.equal(lens.record({ sql: 'SELECT 2', parameters: trap, engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, context: null }), undefined);
+    const text = { toString: () => { throw new Error('statement marker_secret'); } } as unknown as string;
+    const input = (sql: string, error?: Error) => ({ sql, engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, error, context: null, get parameters(): unknown { throw new Error('parameter trap marker_param_value'); } });
+    // Successful statement whose text cannot be had from the input: record() fails internally.
+    assert.equal(lens.record(input(text)), undefined);
+    assert.equal(lens.record(input(text)), undefined);
     assert.deepEqual(cap.lines, ['E failed to record a query (Error; further errors are only counted)']);
-    // Failed statement: the same object is counted as no parameters and the failure kept.
-    const e = lens.record({ sql: 'SELECT 3', parameters: trap, engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, error: new Error('x'), context: null });
-    assert.equal(e?.paramCount, 0);
+    // A failed one is kept. And parameters that cannot be had from the input are no parameters, for either: the getter does not run (source review of c72653b, finding 4).
+    for (const e of [lens.record(input(text, new Error('x'))), lens.record(input('SELECT 3', new Error('x'))), lens.record(input('SELECT 3'))]) assert.equal(e?.paramCount, 0);
     assert.equal(lens.store.counters.internalErrors, 2);
+    // A proxy that throws is no failure any more: none of its traps runs.
+    const trap = new Proxy({}, { ownKeys() { throw new Error('parameter trap marker_param_value'); } });
+    assert.equal(lens.record({ sql: 'SELECT 1', parameters: trap, engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, context: null })?.paramCount, 0);
+    assert.deepEqual([lens.store.counters.internalErrors, cap.lines.length], [2, 1]);
     lens.close();
   });
 
@@ -394,6 +403,187 @@ describe('F-4: internal logging is fixed text', () => {
     const results = [new TypeError('m'), new RangeError('m'), new SyntaxError('m'), new ReferenceError('m'), new Custom('m'), 'marker string', null, undefined, { message: 'marker' },
       new Proxy({}, { getPrototypeOf() { throw new Error('marker'); } })].map(errorKind);
     assert.deepEqual(results, ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'Error', 'non-Error value', 'non-Error value', 'non-Error value', 'non-Error value', 'unreadable value']);
+  });
+
+  // Assessment of 9f7687d, finding 2: `instanceof` asked a thrown Proxy for its prototype, which ran its trap.
+  it('errorKind runs no code of a thrown value: no trap, no getter, no Symbol.hasInstance', () => {
+    const ran: string[] = [];
+    const spy = spyProxy(ran);
+    class Sub extends RangeError {}
+    const getters = Object.defineProperties(new TypeError('m'), Object.fromEntries(['name', 'message', 'stack', 'constructor', 'cause'].map((k) => [k, { get: () => ran.push(k) }])));
+    const long = Array.from({ length: 5_000 }).reduce<object>((p) => Object.create(p) as object, new Error('m'));
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    Object.defineProperty(Error, Symbol.hasInstance, { configurable: true, value: () => ran.push('hasInstance') > 0 });
+    try {
+      const values = [spy({}), spy(new Error('m')), spy(() => 0), Object.create(spy({})), Object.create(Object.create(spy(new Error('m')))), revoked.proxy, long];
+      assert.deepEqual(values.map(errorKind), values.map(() => 'unreadable value'));
+      assert.deepEqual([getters, new Sub('m'), Object.create(new SyntaxError('m')), Object.create(null), () => 0, []].map(errorKind), ['TypeError', 'RangeError', 'SyntaxError', 'non-Error value', 'non-Error value', 'non-Error value']);
+    } finally {
+      delete (Error as { [Symbol.hasInstance]?: unknown })[Symbol.hasInstance];
+    }
+    assert.deepEqual(ran, []);
+  });
+
+  it('a recording that fails with a thrown Proxy: none of its traps runs, the log line is fixed, and capture goes on', () => {
+    for (const capture of ['full', 'restricted'] as const) {
+      const ran: string[] = [];
+      const spy = spyProxy(ran);
+      for (const thrown of [spy({}), spy(new Error('marker_secret')), Object.create(spy({}))] as unknown[]) {
+        const { lens, cap } = lensWith({ capture });
+        const failing = { toString: () => { throw thrown; } } as unknown as string;
+        const input = { sql: 'SELECT a FROM t WHERE b = $1', parameters: [1], engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, context: null };
+        for (let i = 0; i < 2; i++) assert.equal(lens.record({ ...input, sql: failing }), undefined);
+        assert.deepEqual(cap.lines, ['E failed to record a query (unreadable value; further errors are only counted)']);
+        assert.deepEqual([lens.store.counters.internalErrors, lens.store.eventCount], [2, 0]);
+        // A failed statement is kept in its group, without its text.
+        assert.equal(lens.record({ ...input, sql: failing, error: new Error('x') })?.success, false);
+        assert.ok(lens.record(input));
+        assert.doesNotMatch(JSON.stringify([lens.store.getEvents(), lens.snapshot(NOW), cap.lines]), /marker/);
+        assert.deepEqual(ran, []);
+        lens.close();
+      }
+    }
+  });
+
+  it('a teardown that throws a Proxy: the same', () => {
+    const ran: string[] = [];
+    const { lens, cap } = lensWith();
+    lens.onClose(() => {
+      throw spyProxy(ran)(new Error('marker'));
+    });
+    lens.close();
+    assert.deepEqual([cap.lines, ran], [['E teardown failed (unreadable value)'], []]);
+  });
+});
+
+// Assessments of 9f7687d (finding 1) and e8e8dc7 (findings 1 to 3): matching wrote to the application's own RegExp, and custom matchers ran its code.
+describe('a configured RegExp belongs to the application', () => {
+  const statement = (sql: string, extra: object = {}) => ({ sql, parameters: [1, 2, 3], engine: 'postgres', source: 't', durationMs: 1, startedAt: NOW, context: null, ...extra });
+  const PAGED = 'SELECT a FROM t WHERE b = $1 LIMIT $2 OFFSET $3';
+
+  it('its lastIndex is as before after every kind of recording and every analysis, whatever its flags and value', () => {
+    const odd = { valueOf: () => assert.fail('lastIndex was read as a number') };
+    for (const flags of ['', 'g', 'y', 'gi', 'gy']) {
+      for (const source of ['SELECT', 'nowhere']) {
+        for (const lastIndex of [0, 5, 1e9, -1, odd as unknown as number]) {
+          const mine = [new RegExp(source, flags), new RegExp(source, flags)] as const;
+          for (const p of mine) p.lastIndex = lastIndex;
+          for (const options of [{ ignoreQueries: [mine[0]] }, { nPlusOne: { minRepeats: 2, minDistinctParameterSets: 2, ignore: [mine[1]] } }, { capture: 'restricted', nPlusOne: { ignore: [mine[1]] } }] as SQLOrbitOptions[]) {
+            const { lens } = lensWith(options);
+            const ctx = lens.beginRequest('GET', '/r');
+            for (let i = 0; i < 6; i++) {
+              lens.record(statement(PAGED, { parameters: [i, 2, 3], context: ctx }));
+              lens.record(statement('SELECT a FROM t WHERE b = $1', { parameters: [i], context: ctx }));
+            }
+            lens.record(statement('SELECT 1', { error: new Error('x') }));
+            lens.endRequest(ctx, 200, '/r');
+            const { fingerprints } = lens.snapshot(NOW);
+            for (const f of fingerprints) lens.fingerprint(f.fingerprint);
+            lens.request(ctx.id);
+            assert.equal(lens.store.counters.internalErrors, 0);
+            lens.close();
+          }
+          for (const p of mine) assert.equal(p.lastIndex, lastIndex, `/${source}/${flags}`);
+        }
+      }
+    }
+  });
+
+  it('matching is as documented: each statement from its start, with every flag, a lastIndex set, or a frozen RegExp', () => {
+    const sqls = ['SELECT a FROM t WHERE d = ?', 'SELECT b FROM t WHERE d = ?', 'SELECT c FROM t WHERE d = ?'];
+    let hits = 0;
+    for (const flags of ['', 'd', 'g', 'i', 'm', 's', 'u', 'v', 'y', 'gi', 'gy', 'dgimsuy']) {
+      for (const source of ['SELECT a', 'select a', '^SELECT [ab]', 'b FROM', 't.WHERE', '\\bd = \\?$', 'nowhere']) {
+        for (const prepare of [(p: RegExp) => p, (p: RegExp) => Object.assign(p, { lastIndex: 7 }), (p: RegExp) => Object.freeze(p)]) {
+          const matched = sqls.filter((sql) => new RegExp(source, flags).test(sql));
+          hits += matched.length;
+          const run = (options: SQLOrbitOptions) => {
+            const { lens } = lensWith(options);
+            const ctx = lens.beginRequest('GET', '/m');
+            for (let i = 0; i < 4; i++) for (const sql of sqls) lens.record(statement(sql.replace('?', '$1'), { parameters: [i], context: ctx }));
+            lens.endRequest(ctx, 200, '/m');
+            const { ignored, internalErrors } = lens.store.counters;
+            const reported = lens.snapshot(NOW).warnings.filter((w) => w.kind === 'possible-n-plus-one').map((w) => w.sql).sort();
+            lens.close();
+            return { ignored, internalErrors, reported };
+          };
+          const rest = sqls.filter((sql) => !matched.includes(sql));
+          const limits = { minRepeats: 2, minDistinctParameterSets: 2 };
+          const name = `/${source}/${flags}`;
+          assert.deepEqual(run({ ignoreQueries: [prepare(new RegExp(source, flags))], nPlusOne: limits }), { ignored: 4 * matched.length, internalErrors: 0, reported: rest }, name);
+          assert.deepEqual(run({ nPlusOne: { ...limits, ignore: [prepare(new RegExp(source, flags))] } }), { ignored: 0, internalErrors: 0, reported: rest }, name);
+        }
+      }
+    }
+    assert.ok(hits > 100, String(hits));
+  });
+
+  it('a loop of the application over its own RegExp is not disturbed by the statements it runs', () => {
+    const mine = /\w+/g;
+    const { lens } = lensWith({ ignoreQueries: [mine] });
+    const words: string[] = [];
+    for (let m = mine.exec('one two three'); m && words.length < 10; m = mine.exec('one two three')) {
+      words.push(m[0]);
+      lens.record(statement('SELECT 1'));
+    }
+    assert.deepEqual([words, lens.store.counters.ignored], [['one', 'two', 'three'], 3]);
+    lens.close();
+  });
+
+  it('anything but an ordinary RegExp is refused when SQLOrbit is created, without running its test or exec', () => {
+    const run = () => assert.fail('code of the pattern ran');
+    class Sub extends RegExp {}
+    class Custom extends RegExp {
+      override exec(): null {
+        return run();
+      }
+    }
+    const lookalike = Object.create(RegExp.prototype, { test: { value: run } }) as RegExp;
+    // As in finding 1 of the assessment of e8e8dc7: only test is bound to the RegExp behind the Proxy.
+    const target = /SELECT/g;
+    const bound = new Proxy(target, { get: (t, key, self) => (key === 'test' ? t.test.bind(t) : Reflect.get(t, key, self) as unknown) });
+    const own = (key: PropertyKey, value: unknown = run) => Object.defineProperty(/SELECT/g, key, { value });
+    const getter = Object.defineProperty(/SELECT/, 'test', { get: run });
+    const refused = [new Sub('x'), new Custom('x', 'g'), lookalike, bound, new Proxy(/x/, {}), own('test'), own('exec'), own('flags', ''), own(Symbol.match, false), getter, Object.setPrototypeOf(/x/, null), Object.setPrototypeOf(/x/, Sub.prototype)] as RegExp[];
+    for (const [i, pattern] of refused.entries()) {
+      for (const [name, options] of [['ignoreQueries', { ignoreQueries: ['x', pattern] }], ['nPlusOne.ignore', { nPlusOne: { ignore: ['x', pattern] } }]] as Array<[string, SQLOrbitOptions]>) {
+        assert.throws(() => lensWith(options), (e: Error) => e instanceof SQLOrbitConfigError && e.message.includes(`${name}[1] must be `) && !e.message.includes('SELECT'), `${i} ${name}`);
+      }
+    }
+    assert.equal(target.lastIndex, 0);
+  });
+
+  it('patterns are taken when SQLOrbit is created: what happens to the RegExp or the list later does not count, and none of its code runs', () => {
+    const mine = /SELECT a/g;
+    const list = [mine];
+    for (const options of [{ ignoreQueries: list }, { capture: 'restricted', nPlusOne: { ignore: list } }] as SQLOrbitOptions[]) {
+      const { lens } = lensWith(options);
+      Object.assign(mine, { test: () => assert.fail('test ran'), exec: () => assert.fail('exec ran'), lastIndex: { valueOf: () => assert.fail('lastIndex was read as a number') } });
+      list.push(/SELECT/g);
+      const ctx = lens.beginRequest('GET', '/l');
+      for (let i = 0; i < 6; i++) for (const column of ['a', 'b']) lens.record(statement(`SELECT ${column} FROM t WHERE d = $1`, { parameters: [i], context: ctx }));
+      lens.endRequest(ctx, 200, '/l');
+      assert.deepEqual([lens.store.counters.ignored, lens.store.counters.internalErrors], [options.ignoreQueries ? 6 : 0, 0]);
+      assert.equal(lens.snapshot(NOW).summary.possibleNPlusOne, 1);
+      lens.close();
+      list.length = 1;
+      for (const key of ['test', 'exec'] as const) delete (mine as Partial<RegExp>)[key];
+    }
+  });
+
+  it('no SQL text stays behind as the last RegExp subject (P-2), whether a pattern matches or not', () => {
+    for (const pattern of [/SELECT marker/, /SELECT marker/g, /marker_\w+/y, /nowhere/]) {
+      for (const options of [{ ignoreQueries: [pattern] }, { nPlusOne: { ignore: [pattern] } }] as SQLOrbitOptions[]) {
+        const { lens } = lensWith(options);
+        for (const error of [undefined, new Error('x')]) {
+          /before/.test('before');
+          lens.record(statement('SELECT marker_column FROM t WHERE b = $1 LIMIT $2 OFFSET $3', { error }));
+          assert.deepEqual([RegExp.input, RegExp.lastMatch, RegExp.rightContext], ['', '', '']);
+        }
+        lens.close();
+      }
+    }
   });
 });
 

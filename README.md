@@ -16,11 +16,13 @@ explicitly authorized, short production troubleshooting session. It is not an al
 monitor (APM): it adds CPU per query ([PERFORMANCE.md](PERFORMANCE.md)), keeps its data in one
 process's memory, and builds dashboard snapshots on the application's event loop.
 
-> **Status: alpha (0.1.0-alpha.1), not production-ready.** The 13 `@sqlorbit/*` packages are on npm.
+> **Status: alpha (0.1.0-alpha.2), not production-ready.** The 13 `@sqlorbit/*` packages are on npm.
+> This page describes the version named here; its install commands work once npm lists that version
+> (`npm view @sqlorbit/core versions`).
 > APIs and defaults may change between alpha versions. SQLOrbit is tested against real PostgreSQL,
 > MariaDB and MySQL databases (see [Tests](#tests)) and has known gaps ([LIMITATIONS.md](LIMITATIONS.md)).
 >
-> SQLOrbit undergoes automated security testing, database integration testing and AI-assisted adversarial review. Its initial release has not received an independent human security audit. ([Details](SECURITY.md#independent-review))
+> SQLOrbit undergoes automated security testing, database integration testing and AI-assisted adversarial review. Its initial release has not received an independent human security audit, and neither has any later one. ([Details](SECURITY.md#independent-review))
 
 **Contents:** [Features](#features) · [Quick start](#quick-start) ·
 [Supported libraries](#supported-frameworks-and-databases) · [Installation](#installation) ·
@@ -52,10 +54,10 @@ A complete Express application with PostgreSQL (`pg`); Node.js 22 or 24 and a Po
 are required.
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/pg@0.1.0-alpha.1 pg express
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/pg@0.1.0-alpha.2 pg express
 ```
 
-Keep every `@sqlorbit/*` package on the same version; `--save-exact` records `0.1.0-alpha.1`
+Keep every `@sqlorbit/*` package on the same version; `--save-exact` records `0.1.0-alpha.2`
 exactly, not as a `^` range that could later float to another alpha.
 
 Save this as `app.js`:
@@ -130,7 +132,7 @@ If `/__sqlorbit/` answers 404, SQLOrbit is off: see [Troubleshooting](#troublesh
 | `@sqlorbit/dashboard` | the dashboard's static files | none | none |
 | `@sqlorbit/http` | request scopes + protected dashboard for any Node.js HTTP server | core, dashboard | none |
 | `@sqlorbit/pg` | node-postgres | core | `pg` ^8.11.0 (optional) |
-| `@sqlorbit/mysql2` | mysql2 (MySQL/MariaDB) | core | `mysql2` ^3.22.0 (optional) |
+| `@sqlorbit/mysql2` | mysql2 (MySQL/MariaDB) | core | `mysql2` ^3.25.0 (optional) |
 | `@sqlorbit/knex` | Knex.js query builder | core | `knex` ^3.0.1 (optional) |
 | `@sqlorbit/sequelize` | Sequelize 6 | core | `sequelize` ^6.37.8 (optional) |
 | `@sqlorbit/mikro-orm` | MikroORM 6 and 7 (SQL drivers) | core | `@mikro-orm/core` ^6.6.14 \|\| ^7.0.14 (optional) |
@@ -138,7 +140,7 @@ If `/__sqlorbit/` answers 404, SQLOrbit is off: see [Troubleshooting](#troublesh
 | `@sqlorbit/drizzle` | Drizzle ORM with node-postgres, mysql2 or better-sqlite3 | core, pg, mysql2 (the SQLOrbit adapters, not the drivers) | `drizzle-orm` ^0.45.2 \|\| 1.0.0-rc.5 (optional) |
 | `@sqlorbit/kysely` | Kysely with its PostgreSQL, MySQL or SQLite dialect | core | `kysely` ^0.28.17 \|\| ^0.29.0 (optional) |
 | `@sqlorbit/typeorm` | TypeORM (tested with mysql2/MariaDB) | core | `typeorm` ^0.3.31 \|\| ^1.1.2 |
-| `@sqlorbit/nestjs` | NestJS module (optional) | core, dashboard, http | `@nestjs/*` ^11.0.0, `reflect-metadata` ^0.1.13 \|\| ^0.2.2, `rxjs` ^7.1.0 |
+| `@sqlorbit/nestjs` | NestJS module (optional) | core, dashboard, http | `@nestjs/*` ^10.4.17 \|\| ^11.0.0, `reflect-metadata` ^0.1.13 \|\| ^0.2.2, `rxjs` ^7.1.0 |
 
 Install only what you use. None of the packages depends on a web framework except
 `@sqlorbit/nestjs`, and none installs a database driver.
@@ -148,12 +150,13 @@ Install only what you use. None of the packages depends on a web framework excep
 - Node.js 22 or 24 (`engines`: `^22.0.0 || ^24.0.0`). SQLOrbit's own packages are tested on 22.0.0 and
   24.0.0 (the floors) and on the newest 22.x and 24.x, on Linux; 22 also on Windows. Some libraries
   need a newer minor themselves; see the last column.
-- One of these libraries. "Supported" is the declared peer range; every lower bound in it is tested.
+- One of these libraries. "Supported" is the declared peer range; every lower bound in it is tested,
+  except mysql2 3.25.0: its mandatory CI compatibility test was pending on 2026-12-24, and no version is released unless it passes.
 
 | Library | Supported | Tested | Databases | Node.js minimum |
 |---|---|---|---|---|
 | `pg` | ^8.11.0 | 8.11.0, 8.23.1 | PostgreSQL 17 | 22.0 |
-| `mysql2` | ^3.22.0 | 3.22.0, 3.24.6 | MariaDB 11.4 | 22.0 |
+| `mysql2` | ^3.25.0 | 3.27.0 (locally); 3.25.0 pending in CI | MariaDB 11.4 | 22.0 |
 | Knex | ^3.0.1 | 3.0.1, 3.3.0 (`pg`, `mysql2`) | PostgreSQL 17, MariaDB 11.4 | 22.0 |
 | Sequelize | ^6.37.8 | 6.37.8 (`postgres`, `mysql` dialects) | PostgreSQL 17, MariaDB 11.4 | 22.0 |
 | MikroORM | ^6.6.14 \|\| ^7.0.14 | 6.6.14, 7.0.14, 7.2.5 (`@mikro-orm/postgresql`, `@mikro-orm/mariadb`) | PostgreSQL 17, MariaDB 11.4 | 22.0 for 6; **22.17** for 7 |
@@ -161,11 +164,11 @@ Install only what you use. None of the packages depends on a web framework excep
 | Drizzle ORM | ^0.45.2 \|\| 1.0.0-rc.5 | 0.45.2, 0.45.4, 1.0.0-rc.5 (node-postgres, mysql2, better-sqlite3 12.11.1 and 13.0.3) | PostgreSQL 17, MariaDB 11.4, SQLite | 22.0 |
 | Kysely | ^0.28.17 \|\| ^0.29.0 | 0.28.17, 0.29.0, 0.29.6, 0.29.7 (`PostgresDialect`, `MysqlDialect`, `SqliteDialect`) | PostgreSQL 17, MariaDB 11.4, SQLite | 22.0; **22.12** to `require()` Kysely 0.29 (an ES module) |
 | TypeORM | ^0.3.31 \|\| ^1.1.2 | 0.3.31, 1.1.2 (`mariadb` driver type, mysql2) | MariaDB 11.4 only | 22.0 for 0.3; **22.13 / 24.11** for 1.1 |
-| NestJS (`@sqlorbit/nestjs`) | `@nestjs/*` ^11.0.0, `reflect-metadata` ^0.1.13 \|\| ^0.2.2, `rxjs` ^7.1.0 | 11.0.0 (with reflect-metadata 0.1.13, rxjs 7.1.0) and 11.2.8 (0.2.2, 7.8.2), Express platform | – | 22.0 |
+| NestJS (`@sqlorbit/nestjs`) | `@nestjs/*` ^10.4.17 \|\| ^11.0.0, `reflect-metadata` ^0.1.13 \|\| ^0.2.2, `rxjs` ^7.1.0 | 10.4.17 and 11.0.0 (with reflect-metadata 0.1.13, rxjs 7.1.0) and 11.2.8 (0.2.2, 7.8.2), Express platform (Express 4 under NestJS 10, 5 under 11); 10.4.22 checked locally, not in CI | – | 22.0 |
 
 - **Drizzle 1.0:** only `1.0.0-rc.5` is supported, exactly. Later release candidates, 1.0.0 and the
   branch builds Drizzle publishes as `1.0.0-rc.N-<hash>` are not, until they are tested.
-- **Excluded for security, although they work:** mysql2 3.20.0–3.21.x (GHSA-3f6p-5ww8-9rcr, high) and
+- **Excluded for security, although they work:** mysql2 3.20.0–3.24.6 (GHSA-f763-mv98-7rv9, high; before 3.22.0 also GHSA-3f6p-5ww8-9rcr, high) and
   Sequelize 6.29.0–6.37.7 (GHSA-6457-6jrx-69cr, high; GHSA-v8fg-2rw7-q452, critical). The adapters
   still run with them (mysql2 from 3.20.0, Sequelize from 6.29.0); npm reports the peer mismatch.
 - **Node.js minimums** in bold are the libraries' own (`engines`), not SQLOrbit's; SQLOrbit does not
@@ -183,16 +186,24 @@ Install only what you use. None of the packages depends on a web framework excep
   MySQL-compatible distributions are untested
   ([LIMITATIONS.md](LIMITATIONS.md), "Versions verified").
 - TypeScript users of `@sqlorbit/nestjs` need `@types/express` 5 (its declarations use Express
-  types), as NestJS projects on the Express platform normally have.
-- Optional: Express 5 (tested 5.2.1), Fastify 5 (tested 5.12.7), NestJS 11 with the Express
-  platform (tested 11.2.8). Plain `node:http` needs nothing else.
+  types), as NestJS projects on the Express platform normally have; with NestJS 10, `@types/express` 4
+  also type-checks.
+- Optional: Express 5 (tested 5.2.1), Fastify 5 (tested 5.12.7), NestJS 10 or 11 with the Express
+  platform (tested 10.4.17, 10.4.22 and 11.2.8). Plain `node:http` needs nothing else.
 
 ## Installation
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release; the `alpha` and `latest` dist-tags both
-> point to it today. The commands below pin it with `--save-exact`; keep every `@sqlorbit/*` package
+> **Alpha.** The `alpha` dist-tag names the newest alpha. The commands below pin this version with `--save-exact`; keep every `@sqlorbit/*` package
 > on the same version. Alpha versions may change incompatibly. To build the packages yourself, see
 > [Building from source](#building-from-source).
+
+> **MariaDB or MySQL with an ORM or query builder: turn on restricted capture.** Create SQLOrbit with
+> `createSQLOrbit({ capture: 'restricted' })`. This applies to TypeORM, Prisma, Drizzle, Kysely, Knex, Sequelize and MikroORM, with
+> or without NestJS. SQLOrbit removes values from the SQL it shows there too, but it is **not established** that this always
+> works: the security assessment for this version covers only `@sqlorbit/mysql2` used directly, on `utf8mb4` connections to four
+> server versions with mysql2 3.27.0. Do the same with `@sqlorbit/mysql2` outside that scope. Restricted capture keeps no SQL
+> text: rows show a label, the statement type and timings. The exact scope:
+> [SECURITY.md](SECURITY.md#sql-confidentiality-protections-and-assurance).
 
 Install the core, `@sqlorbit/http` for the dashboard (or `@sqlorbit/nestjs`), and the integration
 for your database library. The libraries are peer dependencies: your application installs them, or
@@ -200,16 +211,16 @@ already has them.
 
 | Your stack | Install | Example |
 |---|---|---|
-| Plain Node.js with PostgreSQL (`pg`) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/pg@0.1.0-alpha.1 pg` | [@sqlorbit/pg](packages/pg/README.md) |
-| mysql2 (MySQL protocol, tested on MariaDB) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/mysql2@0.1.0-alpha.1 mysql2` | [@sqlorbit/mysql2](packages/mysql2/README.md) |
-| TypeORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/typeorm@0.1.0-alpha.1 typeorm reflect-metadata mysql2` | [@sqlorbit/typeorm](packages/typeorm/README.md) |
-| Prisma (with a driver adapter) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/prisma@0.1.0-alpha.1 @prisma/client @prisma/adapter-pg` | [@sqlorbit/prisma](packages/prisma/README.md) |
-| Drizzle ORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/drizzle@0.1.0-alpha.1 drizzle-orm pg` | [@sqlorbit/drizzle](packages/drizzle/README.md) |
-| Kysely | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/kysely@0.1.0-alpha.1 kysely pg` | [@sqlorbit/kysely](packages/kysely/README.md) |
-| Knex | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/knex@0.1.0-alpha.1 knex pg` | [@sqlorbit/knex](packages/knex/README.md) |
-| Sequelize | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/sequelize@0.1.0-alpha.1 sequelize pg` | [@sqlorbit/sequelize](packages/sequelize/README.md) |
-| MikroORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/mikro-orm@0.1.0-alpha.1 @mikro-orm/core @mikro-orm/postgresql` | [@sqlorbit/mikro-orm](packages/mikro-orm/README.md) |
-| NestJS with TypeORM (optional) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/nestjs@0.1.0-alpha.1 @sqlorbit/typeorm@0.1.0-alpha.1 @nestjs/typeorm typeorm mysql2`, or another integration instead of TypeORM | [@sqlorbit/nestjs](packages/nestjs/README.md) |
+| Plain Node.js with PostgreSQL (`pg`) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/pg@0.1.0-alpha.2 pg` | [@sqlorbit/pg](packages/pg/README.md) |
+| mysql2 (MySQL protocol, tested on MariaDB) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/mysql2@0.1.0-alpha.2 mysql2` | [@sqlorbit/mysql2](packages/mysql2/README.md) |
+| TypeORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/typeorm@0.1.0-alpha.2 typeorm reflect-metadata mysql2` | [@sqlorbit/typeorm](packages/typeorm/README.md) |
+| Prisma (with a driver adapter) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/prisma@0.1.0-alpha.2 @prisma/client @prisma/adapter-pg` | [@sqlorbit/prisma](packages/prisma/README.md) |
+| Drizzle ORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/drizzle@0.1.0-alpha.2 drizzle-orm pg` | [@sqlorbit/drizzle](packages/drizzle/README.md) |
+| Kysely | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/kysely@0.1.0-alpha.2 kysely pg` | [@sqlorbit/kysely](packages/kysely/README.md) |
+| Knex | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/knex@0.1.0-alpha.2 knex pg` | [@sqlorbit/knex](packages/knex/README.md) |
+| Sequelize | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/sequelize@0.1.0-alpha.2 sequelize pg` | [@sqlorbit/sequelize](packages/sequelize/README.md) |
+| MikroORM | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/mikro-orm@0.1.0-alpha.2 @mikro-orm/core @mikro-orm/postgresql` | [@sqlorbit/mikro-orm](packages/mikro-orm/README.md) |
+| NestJS with TypeORM (optional) | `npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/nestjs@0.1.0-alpha.2 @sqlorbit/typeorm@0.1.0-alpha.2 @nestjs/typeorm typeorm mysql2`, or another integration instead of TypeORM | [@sqlorbit/nestjs](packages/nestjs/README.md) |
 
 Replace `pg` with `mysql2` (or `better-sqlite3` for Drizzle and Kysely) for those databases. Prisma
 also needs the Prisma 7 CLI for `prisma generate`: `npm install --save-dev prisma@7.10.1`. Pin it:
@@ -610,22 +621,32 @@ miss a real N+1 or flag a legitimate loop.
 |---|---|---|
 | `enabled` | `NODE_ENV` is exactly `development` or `test` | Master switch (`true` or `false`) |
 | `allowInProduction` | `false` | Also required, with `enabled: true`, whenever `NODE_ENV` is anything else: `production`, `prod`, `staging`, unset, … (see below) |
+| `profile` | `"development"` | `"production"` (experimental, M4) changes the defaults of the options you do not set; never enables SQLOrbit. See [Production profile](#production-profile-experimental) |
+| `capture` | `"full"` (`"restricted"` with the production profile) | `"restricted"` retains no SQL text, no deterministic fingerprints, no request paths and only the category of a failed query. See [Production profile](#production-profile-experimental) |
 | `slowQueryThresholdMs` | `200` | Slow threshold |
 | `maxEvents` / `maxRequests` | `5000` / `2000` | Ring-buffer sizes |
 | `maxQueryLength` / `maxInputLength` | `2000` / `50000` | Stored SQL length / tokenized input length |
-| `mysqlClientEncoding` | — | **Removed** (SRC-01, K-1). Any value throws `SQLOrbitConfigError`, as do `declareMysqlClientEncoding()` and `verifyMysql2ClientEncoding()`. SQLOrbit cannot observe a MariaDB or MySQL connection's character set for the life of the connection, so those statements are always read up to their first non-ASCII character. Remove the option. See [LIMITATIONS.md](LIMITATIONS.md) |
-| `sampleRate` | `1` | Fraction of requests captured (decided per request) |
-| `alwaysCaptureSlowAndFailed` | `true` | Keep slow/failed queries from unsampled requests |
-| `ignoreQueries` | `[]` | Non-empty strings (substring match) or RegExps matched against normalized SQL, which for a withheld statement is its fixed label; an array without holes |
-| `nPlusOne.minRepeats` / `.minDistinctParameterSets` / `.ignore` | `5` / `5` / `[]` | N+1 heuristic tuning |
+| `maxRetainedBytes` | 32 MiB, or 1 KiB × (`maxEvents` + `maxRequests`) if more | Budget for the store's retained events, SQL rows and request records, in **accounted** bytes (an estimate, not process memory). Over it, the oldest are removed and counted. An integer from 1 MiB to 64 GiB, at least what one query of `maxQueryLength` can need. See [LIMITATIONS.md](LIMITATIONS.md) |
+| `maxPendingQueries` | `10000` | Adapter entries for queries in flight, across all adapters, DataSources and runners. Past it the oldest entry is released and counted (`pendingEvicted`); the query itself is not affected. An integer from 1 to 1 000 000; an entry count, not a memory budget |
+| `maxPendingAgeMs` | `900000` (15 min) | Age after which an adapter's entry for a query still in flight is released and counted (`pendingExpired`). The query itself is not affected; its completion is recorded without a request (TypeORM) or not recorded (Knex). Checked whenever an entry is added and, only while the overload monitor runs (`overload.enabled`, on with `profile: "production"`, off by default), once per second; no timer per query. With the monitor off, expired entries stay until the next query is tracked. An integer from 1 000 to 86 400 000 |
+| `maxAnalysisBytes` | `maxRetainedBytes` | Budget for building one analysis (snapshot, details), in **estimated** bytes of what the build allocates. Over it, only the newest events that fit are analyzed and the snapshot says so (`analysis.complete: false`, counter `analysisPartial`). At the other defaults a whole analysis always fits. An integer from 1 MiB to 64 GiB; an estimate, not a memory limit. See [LIMITATIONS.md](LIMITATIONS.md) |
+| `exceptionalCapture.perSecond` / `.burst` | `100` / `200` | How many slow or failed queries of unsampled requests are kept (`alwaysCaptureSlowAndFailed`), per SQLOrbit instance: a token bucket refilled at `perSecond`, holding at most `burst`. Past it they are skipped before their SQL is read and counted (`exceptionalSkipped`). Integers from 1 to 1 000 000 |
+| `overload.enabled` / `.eventLoopDelayMs` / `.heapUsedRatio` / `.queriesPerSecond` | `false` (`true` with the production profile; M3 defaulted to `true`) / `1000` / `0.9` / `20000` | Suspends recording while the process is overloaded. Checked once per second: three checks in a row at or above a threshold (99th-percentile event-loop delay in ms, used heap over V8's heap limit, queries offered per second) suspend it; it resumes after at least 30 s (doubled for each suspension soon after a resume, up to 10 min) and five checks in a row below 70 % of every threshold. Dropped queries are counted (`droppedWhileSuspended`). Ranges: `true` or `false` / 10–60 000 / 0.1–0.99 / 100–10 000 000. See [LIMITATIONS.md](LIMITATIONS.md) |
+| `mysqlClientEncoding` | — | **Removed** (SRC-01, K-1). Any value throws `SQLOrbitConfigError`, as do `declareMysqlClientEncoding()` and `verifyMysql2ClientEncoding()`. SQLOrbit cannot observe a MariaDB or MySQL connection's character set for the life of the connection, so the SQL text it keeps and shows for those engines always ends at the first non-ASCII character. Remove the option. See [LIMITATIONS.md](LIMITATIONS.md) |
+| `sampleRate` | `1` (`0.05` with the production profile) | Fraction of requests captured (decided per request) |
+| `alwaysCaptureSlowAndFailed` | `true` | Keep slow/failed queries from unsampled requests, within `exceptionalCapture`. `true` or `false` (other values throw since M3). With `false` and `sampleRate < 1`, the TypeORM and Knex integrations keep no entry at all for queries of unsampled requests |
+| `ignoreQueries` | `[]` | Non-empty strings (substring match) or ordinary RegExps (any flags; copied at startup, custom matchers are refused) matched against normalized SQL, which for a withheld statement is its fixed label; an array without holes |
+| `nPlusOne.minRepeats` / `.minDistinctParameterSets` / `.ignore` | `5` / `5` / `[]` | N+1 heuristic tuning; `ignore` takes what `ignoreQueries` takes, or a fingerprint |
 | `repeatedIdentical.minRepeats` | `5` | Identical-repeat threshold |
 | `path` (Nest module / `createSQLOrbitHttp`) | `__sqlorbit` | Mount path (Nest: relative to any global prefix; http: the full path the server receives) |
-| `auth.token` / `auth.authorize` | none | At least one is required when enabled |
+| `dashboard` (Nest module / `createSQLOrbitHttp`) | `true` (`false` with the production profile) | `false`: request tracking only; no dashboard route, server, authentication or session state (M4) |
+| `auth.token` / `auth.authorize` | none | At least one is required when enabled and the dashboard is served |
 | `auth.sessionTtlMs` / `auth.cookieSecure` / `auth.maxFailedLogins` | 8 h / `auto` / 10 | Session settings: an integer from 1 000 ms to 7 days / `auto`, `true` or `false` / an integer from 1 to 1 000. Other values refuse to start. Behind a TLS-terminating proxy that the framework does not know about, set `cookieSecure: true` |
 | `allowRemote` (Nest module / `createSQLOrbitHttp`) | `false` | Serve the dashboard to non-local connections; see [Network access](#network-access-local-only-by-default) |
 | `allowedHosts` (Nest module / `createSQLOrbitHttp`) | `localhost`, `127.0.0.1`, `[::1]` | Host names the dashboard answers to; replaces the default. See [Allowed hosts](#allowed-hosts-dns-rebinding) |
 
-The TypeScript declarations describe these options.
+The TypeScript declarations describe these options. With `profile: "production"` several defaults differ; see
+[Production profile](#production-profile-experimental).
 
 ### Enabling outside development and test
 
@@ -661,18 +682,107 @@ const sqlOrbit = createSQLOrbit({
 Test runners such as `node --test` and Playwright don't set `NODE_ENV`. Run them with
 `NODE_ENV=test` (Jest sets it automatically), or SQLOrbit stays off.
 
+### Production profile (experimental)
+
+> **Experimental.** The production profile has been measured under sustained local load with one stack only (NestJS,
+> TypeORM, MariaDB 11.4, Node.js 24.22.2, Windows, one machine), where it cost about 9 % more CPU per request than
+> no SQLOrbit (see [PERFORMANCE.md](PERFORMANCE.md)). That is not a production qualification: no other stack, operating
+> system or real workload was tested, and no independent security review of it has been completed. SQLOrbit remains a
+> development tool; running it in production is your decision (see [SECURITY.md](SECURITY.md) and
+> [LIMITATIONS.md](LIMITATIONS.md)).
+
+`profile: "production"` changes the **defaults** of the options you do not set. It never enables SQLOrbit: outside
+`NODE_ENV` `development`/`test` you still need `enabled: true` **and** `allowInProduction: true`, exactly as above.
+An option you set explicitly always wins over the profile.
+
+| Option | `development` (default) | `production` |
+|---|---|---|
+| `sampleRate` | `1` | `0.05` |
+| `capture` | `"full"` | `"restricted"` |
+| `overload.enabled` | `false` | `true` |
+| `maxEvents` / `maxRequests` | `5000` / `2000` | `2000` / `1000` |
+| `maxQueryLength` / `maxInputLength` | `2000` / `50000` | `500` / `10000` |
+| `maxRetainedBytes` (and `maxAnalysisBytes`) | 32 MiB | 16 MiB |
+| `maxPendingQueries` / `maxPendingAgeMs` | `10000` / 15 min | `2000` / 5 min |
+| `exceptionalCapture` | 100/s, bursts of 200 | 10/s, bursts of 50 |
+| dashboard (`@sqlorbit/http`, `@sqlorbit/nestjs`) | served | **not served** unless `dashboard: true` |
+
+**Restricted capture** (`capture: "restricted"`) keeps timings, counts, statement types, failure categories, route
+templates and the N+1 and repeated-query findings of sampled requests, but retains **no SQL text** (rows show a fixed
+label), **no deterministic fingerprints** (fingerprints are keyed with a random per-process key, so they are stable only
+within the process and cannot be computed from a guessed statement without the key; they still identify statements
+within the process, see SECURITY.md), **no request paths** (only the route template the
+framework reports) and, for failed queries, only the error category. It can also be chosen without the profile.
+
+Without a dashboard, read the diagnostics programmatically: `sqlOrbit.snapshot()` (the same data the dashboard shows),
+`sqlOrbit.resources()` (retained bytes, entries in flight, collection state, counters) and `coverage` in both, which says
+whether the data is a complete record or why not (`sampling`, `events-evicted`, `suspended`, `analysis-partial`, …).
+Sampled data is a sample: counts are not totals of the application's activity, and N+1 findings describe the sampled
+requests only.
+
+Standalone TypeORM (no web framework, no dashboard):
+
+```ts
+import { createSQLOrbit } from '@sqlorbit/core';
+import { instrumentDataSource } from '@sqlorbit/typeorm';
+
+const sqlOrbit = createSQLOrbit({
+  profile: 'production',
+  enabled: process.env.SQLORBIT_ENABLED === '1',
+  allowInProduction: process.env.SQLORBIT_ALLOW_PRODUCTION === '1',
+});
+instrumentDataSource(dataSource, sqlOrbit);
+
+// e.g. from a protected admin endpoint or a periodic log line of your own:
+const { coverage, counters, collection } = sqlOrbit.resources();
+const { summary, warnings } = sqlOrbit.snapshot();
+```
+
+NestJS with TypeORM (request scopes, no dashboard, no token needed):
+
+```ts
+import { Module } from '@nestjs/common';
+import { createSQLOrbit } from '@sqlorbit/core';
+import { SQLOrbitModule } from '@sqlorbit/nestjs';
+
+export const sqlOrbit = createSQLOrbit({ profile: 'production', enabled: true, allowInProduction: true });
+
+@Module({ imports: [SQLOrbitModule.forRoot({ sqlOrbit })] }) // dashboard off: the profile's default
+export class AppModule {}
+// TypeORM: subscribers: [createSQLOrbitSubscriber(sqlOrbit)] or instrumentDataSource(dataSource, sqlOrbit)
+```
+
+Express, Fastify or plain `node:http` (`@sqlorbit/http`):
+
+```js
+const { createSQLOrbitHttp } = require('@sqlorbit/http');
+
+const so = createSQLOrbitHttp(sqlOrbit, { dashboard: false }); // explicit; also the production profile's default
+app.use(so.middleware()); // request scopes only: nothing is served, no path is reserved
+```
+
+`dashboard: false` works in development too: request tracking without a dashboard, authentication or any of its
+state. To serve the dashboard under the production profile, set `dashboard: true` explicitly; it then requires
+authentication, answers local connections only unless `allowRemote: true`, checks hosts, CSRF and origins and limits
+logins exactly as in development, and shows the same restricted data as `snapshot()` (SECURITY.md).
+
 ## Security and privacy
 
 The defaults:
 
 - **Off** outside `development` and `test` (see above).
-- **Authentication is required:** a random token of at least 24 characters (`auth.token`), your own
-  check (`auth.authorize`, NestJS guards), or both. Sessions, CSRF and origin checks and a login
+- **Authentication is required** whenever the dashboard is served: a random token of at least 24 characters (`auth.token`), your own
+  check (`auth.authorize`, NestJS guards), or both. With `dashboard: false` (the production profile's default) no
+  dashboard exists to authenticate to. Sessions, CSRF and origin checks and a login
   limiter protect the dashboard.
 - **Local connections only** unless you set `allowRemote: true`, and only for the host names in
   `allowedHosts` (DNS rebinding protection).
 - **No parameter values, no failed statements' SQL, no database error messages** are stored; SQL is
   normalized. Data stays in the process's memory and is gone when it restarts.
+- **MariaDB and MySQL: limited assurance.** These protections apply on every connection, but whether they hold is assessed only
+  for `utf8mb4` connections to four server versions, with mysql2 3.27.0. Anywhere else it is not established: use
+  `capture: "restricted"`, which keeps no SQL text
+  ([details](SECURITY.md#sql-confidentiality-protections-and-assurance)).
 - **No SaaS and no telemetry.**
 
 The full model, the residual risks and the dependency advisories are in [SECURITY.md](SECURITY.md).
@@ -844,10 +954,10 @@ for p in core dashboard http pg mysql2 knex sequelize mikro-orm prisma drizzle k
 In your application, install the tarballs you need, e.g. for plain Node.js with `pg`:
 
 ```bash
-npm install /path/to/sqlorbit/dist-tarballs/sqlorbit-core-0.1.0-alpha.1.tgz \
-            /path/to/sqlorbit/dist-tarballs/sqlorbit-dashboard-0.1.0-alpha.1.tgz \
-            /path/to/sqlorbit/dist-tarballs/sqlorbit-http-0.1.0-alpha.1.tgz \
-            /path/to/sqlorbit/dist-tarballs/sqlorbit-pg-0.1.0-alpha.1.tgz pg
+npm install /path/to/sqlorbit/dist-tarballs/sqlorbit-core-0.1.0-alpha.2.tgz \
+            /path/to/sqlorbit/dist-tarballs/sqlorbit-dashboard-0.1.0-alpha.2.tgz \
+            /path/to/sqlorbit/dist-tarballs/sqlorbit-http-0.1.0-alpha.2.tgz \
+            /path/to/sqlorbit/dist-tarballs/sqlorbit-pg-0.1.0-alpha.2.tgz pg
 ```
 
 Install `@sqlorbit/dashboard` and the other `@sqlorbit/*` dependencies as tarballs too: npm
@@ -871,7 +981,7 @@ npm run test:standalone:drizzle  # the same for examples/plain-node-drizzle (Dri
 npm run test:standalone:kysely  # the same for examples/plain-node-kysely (Kysely 0.29 + pg)
 npm run test:packages     # pack all 13, inspect the tarballs, type-check and run every README example from them
 npm run test:compat       # TypeORM 0.3.31 compatibility
-npm run test:compat:drivers  # each adapter's suite at the floors of its peer ranges (and Kysely 0.29.7), plus the NestJS module on NestJS 11.0.0 with a type-check
+npm run test:compat:drivers  # each adapter's suite at the floors of its peer ranges (and Kysely 0.29.7), plus the NestJS module's tests on NestJS 10.4.17 and 11.0.0 with a type-check
 npm run bench             # overhead measurements (TypeORM round trip, micro-benchmarks)
 npm run bench:adapters    # per-adapter latency, throughput and CPU, SQLOrbit disabled vs enabled
 npm run bench:http        # HTTP requests/s with and without SQLOrbit

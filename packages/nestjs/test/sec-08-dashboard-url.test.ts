@@ -359,6 +359,9 @@ describe('SEC-08: dashboard traffic is classified without Nest class tokens', ()
 
   it('classifies requests the same whatever the letter case of the Windows drive in the working directory', (t) => {
     if (process.platform !== 'win32') return t.skip('Windows drive letters only');
+    // The second copy of Nest comes from the workspace's link to packages/nestjs. The compatibility runner
+    // (tests/compat/driver-versions.mjs) copies the packages instead, where this condition cannot arise.
+    if (process.env.SO_COMPAT_COPIED_PACKAGES === '1') return t.skip('needs the workspace link to packages/nestjs; compat runs copy the packages');
     const root = resolve(__dirname, '..', '..', '..', '..');
     if (!/^[A-Za-z]:/.test(root)) return t.skip(`not a drive-letter path: ${root}`);
     const variants = [root[0].toUpperCase() + root.slice(1), root[0].toLowerCase() + root.slice(1)];

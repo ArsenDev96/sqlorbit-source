@@ -4,7 +4,7 @@
  * apart from the hooks being registered by useSplitReleaseFixture, it is unchanged except for one file of the fixture's
  * private repository:
  *
- *   scripts/release/ebsa.mjs, the path of the private-only full EBSA-001 check, which the public snapshot does not
+ *   scripts/release/authorization.private.mjs, the path of the private-only full authorization check, which the public snapshot does not
  *   contain. The private suite copies the real check there from its checkout and fails without it. The public suite puts
  *   FULL_CHECK_STAND_IN there: a labelled TEST FIXTURE that throws when imported, so anything that loads it refuses. It
  *   exists only so that the allowlist's exclusion of that path is exercised; no public test passes because of it.
@@ -17,14 +17,14 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, posix, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, describe as describePackages, integrityOf, publishOrder, sha256Of } from '../../scripts/release/lib.mjs';
+import { APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, POLICY_PATH, describe as describePackages, integrityOf, publishOrder, sha256Of } from '../../scripts/release/lib.mjs';
 import {
-  ALLOWLIST_SCHEMA, BINDING_PATH, LIMITATIONS, NAMESPACE, PENDING_CHECKS, PREFLIGHT_SCHEMA, SIGNATURE_PATH, SPLIT_AMENDMENT_ID,
+  ALLOWLIST_SCHEMA, BINDING_PATH, LIMITATIONS, NAMESPACE, PENDING_CHECKS, PREFLIGHT_SCHEMA, SIGNATURE_PATH,
   exportSnapshot, gitTreeId, selectSnapshot, serialize, sshKeygen, verifyRelease,
 } from '../../scripts/release/snapshot.mjs';
-import { EXCEPTIONS_SCHEMA, REFERENCES_SCHEMA, runPrivacyGate } from '../../scripts/release/privacy.mjs';
+import { EXCEPTIONS_SCHEMA, REFERENCES_SCHEMA, SCANNER_PINS, runPrivacyGate } from '../../scripts/release/privacy.mjs';
 import { DESTINATION_PATH, DESTINATION_SCHEMA, expectedMetadata } from '../../scripts/release/public-repository.mjs';
 import { fakeScanners, makeTarball } from './helpers.mjs';
 
@@ -55,37 +55,34 @@ export const write = (dir, path, content) => {
 export const json = (v) => `${JSON.stringify(v, null, 2)}\n`;
 let n = 0;
 export const fresh = (name) => join(work, `${name}-${++n}`);
-export const RELEASE_SCRIPTS = ['release.mjs', 'lib.mjs', 'ebsa.mjs', 'snapshot.mjs', 'public-repository.mjs'];
+// privacy.mjs: snapshot.mjs reads the scanner pins from it (R2-01), as the real release scripts do.
+export const RELEASE_SCRIPTS = ['release.mjs', 'lib.mjs', 'authorization.private.mjs', 'snapshot.mjs', 'public-repository.mjs', 'privacy.mjs'];
 export const SNAPSHOT_SCRIPT = join(repoRoot, 'scripts', 'release', 'snapshot.mjs');
 export const RELEASE_SCRIPT = join(repoRoot, 'scripts', 'release', 'release.mjs');
 
 export const byteOrder = (x, y) => Buffer.compare(Buffer.from(x), Buffer.from(y));
 export const sorted = (list) => [...list].sort(byteOrder);
-/** The fixture's exclusion of the private-only full check (Step 283, O-4). */
-export const EBSA_EXCLUDE = '^scripts/release/ebsa\\.mjs$';
-/**
- * TEST FIXTURE: an adopted split-release amendment (no draft marker) and a policy text that names its path and SHA-256.
- * Neither is the real text; the real amendment is a draft and is never published.
- */
-export const A2_PATH = 'EBSA-001_AMENDMENT_A2.md';
-export const A2_FIXTURE = '# synthetic split-release amendment fixture, adopted, not the amendment\n';
-export const A2_SHA256 = sha256Of(Buffer.from(A2_FIXTURE)); export const ADOPTION_DATE = '2026-11-28'; export const OWNER_NAME = 'Ada Fixture';
-export const POLICY_FIXTURE = `# synthetic policy fixture, not the policy\n\nSplit release: ${A2_PATH} (SHA-256 ${A2_SHA256}), adopted on ${ADOPTION_DATE} by ${OWNER_NAME}. For that release, the binding is verified.\n`;
-export let APPROVAL_FIXTURE = json({ schema: 'fixture', candidate: { commit: 'a'.repeat(40) } }); // completed by approveFixtureRelease()
+/** The fixture's exclusion of the private-only full check. */
+export const CHECK_EXCLUDE = '^scripts/release/authorization\\.private\\.mjs$';
+export const ADOPTION_DATE = '2026-11-28';
+export const OWNER_NAME = 'Ada Fixture';
+/** TEST FIXTURE: a policy text. It is not the real one, which is never published. */
+export const POLICY_FIXTURE = '# synthetic policy fixture, not the policy\n\n| S1 | A fixture statement. |\n';
+export let APPROVAL_FIXTURE = json({ schema: 'fixture' }); // completed by approveFixtureRelease()
 /** The fixture's allowlist (schema 3): its rules, the never-published private files, and the exact file list it selects. */
 export const BASE_ALLOWLIST = Object.freeze({
   schema: ALLOWLIST_SCHEMA,
   status: 'test fixture',
   exact: ['.github/workflows/ci.yml', 'README.md'],
   prefixes: ['packages/', 'scripts/'],
-  // Step 283 (O-4, PROPOSED): as in the real allowlist, the full EBSA-001 check stays in the private repository only.
-  excludeRegex: [EBSA_EXCLUDE],
-  neverPublished: ['EBSA-001.md', 'EBSA-001_AMENDMENT_A2.md', 'RELEASE_CRITERIA.md', 'docs/', 'private/', 'scripts/release/ebsa.mjs'],
+  // As in the real allowlist, the full authorization check stays in the private repository only.
+  excludeRegex: [CHECK_EXCLUDE],
+  neverPublished: [POLICY_PATH, 'docs/', 'private/'],
   required: ['README.md', 'scripts/release/lib.mjs'],
   packages: ['packages/core/package.json', 'packages/http/package.json'],
   files: [
     '.github/workflows/ci.yml', 'README.md', 'packages/core/index.js', 'packages/core/package.json', 'packages/http/index.js', 'packages/http/package.json',
-    'scripts/release/lib.mjs', 'scripts/release/public-repository.json', 'scripts/release/public-repository.mjs',
+    'scripts/release/lib.mjs', 'scripts/release/privacy.mjs', 'scripts/release/public-repository.json', 'scripts/release/public-repository.mjs',
     'scripts/release/release.mjs', 'scripts/release/snapshot.mjs',
   ],
   substitutes: [],
@@ -135,25 +132,29 @@ export let bindingFile;
 export let snap;
 export let S;
 export let rebuilt;
-/** TEST FIXTURE standing in for a passing `release.mjs preflight --private` report, which needs EBSA-001's approval. */
+/** TEST FIXTURE standing in for a passing `release.mjs preflight --private` report, which needs the owner's approval. */
 export let PASSING_REPORT;
-/** TEST FIXTURE: the authorization result such a report records (schema 2), for the fixture's policy, approval and A2. */
+/** TEST FIXTURE: the authorization result such a report records, for the fixture's policy and approval. */
 export const PASSING_AUTHORIZATION = () => ({
   function: AUTHORIZATION_FUNCTION, result: 'PASS', problems: 0, gates: [...GATES],
   policySha256: sha256Of(Buffer.from(POLICY_FIXTURE)), approvalManifestSha256: sha256Of(Buffer.from(APPROVAL_FIXTURE)),
-  amendment: { id: SPLIT_AMENDMENT_ID, path: A2_PATH, sha256: A2_SHA256 },
 });
 /**
  * The privacy gate's report for R, made by the real gate with stand-in scanners (helpers.mjs) and a TEST FIXTURE
  * exception file that names each finding in the copied release scripts. Nothing here is a reviewed exception.
+ *
+ * The stand-ins report the docker runtime and the pinned image identity (pinnedStandIns), because a binding needs a
+ * report that claims the real, pinned scanners (R2-01). TEST FIXTURE: no real scanner runs here; the real-scanner
+ * controls are in tests/release/privacy-scanners-real.test.mjs.
  */
+export const pinnedStandIns = (behaviour = {}) => fakeScanners({ ...behaviour, pinned: SCANNER_PINS });
 export let privacyFile;
 export let PASSING_PRIVACY;
 export let plainSnapshot;
 export const PRIVACY_REFERENCES = Buffer.from(json({ schema: REFERENCES_SCHEMA, status: 'test fixture', credentialDigests: [], internalNames: [], markers: [], repositories: [] }));
 export const NO_LOCAL_NAMES = Object.freeze({ host: '', account: '' });
 /** The privacy gate on R's export and the packed tarballs, with every finding of a first run excepted (test fixture). */
-export function privacyFor({ snapshot = plainSnapshot, tarballs = packed, scanners = fakeScanners(), allowlist = ALLOWLIST, commit = R } = {}) {
+export function privacyFor({ snapshot = plainSnapshot, tarballs = packed, scanners = pinnedStandIns(), allowlist = ALLOWLIST, commit = R } = {}) {
   const run = (exceptions) => runPrivacyGate({ repo: priv, commit, snapshot, allowlist, tarballs, references: PRIVACY_REFERENCES, exceptions, signers: commitSigners, scanners, local: NO_LOCAL_NAMES });
   const first = run(null);
   if (!first.report.findings.length) return first;
@@ -205,7 +206,7 @@ export const rejected = (r, ...ids) => {
 };
 
 /**
- * TEST FIXTURE, public suite only: what the fixture's private repository holds at scripts/release/ebsa.mjs. It is not
+ * TEST FIXTURE, public suite only: what the fixture's private repository holds at scripts/release/authorization.private.mjs. It is not
  * the full authorization check and imitates no result of it: importing it throws, so release.mjs reports the check as
  * not available and refuses (split-release.test.mjs shows this).
  */
@@ -215,12 +216,12 @@ export const FULL_CHECK_STAND_IN = [
   '',
 ].join('\n');
 
-/** The bytes the fixture's private repository holds at scripts/release/ebsa.mjs: the real check, or the stand-in. */
+/** The bytes the fixture's private repository holds at scripts/release/authorization.private.mjs: the real check, or the stand-in. */
 function fullCheckSource(fullCheck) {
   if (fullCheck === 'stand-in') return FULL_CHECK_STAND_IN;
   if (fullCheck !== 'real') throw new Error(`fullCheck must be 'real' or 'stand-in', not ${JSON.stringify(fullCheck)}`);
-  const file = join(repoRoot, 'scripts', 'release', 'ebsa.mjs');
-  if (!existsSync(file)) throw new Error('these tests execute the full check scripts/release/ebsa.mjs: they run in the private repository only, and fail without it');
+  const file = join(repoRoot, 'scripts', 'release', 'authorization.private.mjs');
+  if (!existsSync(file)) throw new Error('these tests execute the full check scripts/release/authorization.private.mjs: they run in the private repository only, and fail without it');
   return readFileSync(file);
 }
 
@@ -242,11 +243,9 @@ export function useSplitReleaseFixture({ fullCheck }) {
     priv = join(work, 'private');
     execFileSync('git', ['init', '-q', priv], { env: gitEnv() });
     write(priv, 'README.md', '# fixture\n');
-    write(priv, 'EBSA-001.md', POLICY_FIXTURE);
-    write(priv, A2_PATH, A2_FIXTURE);
-    write(priv, 'RELEASE_CRITERIA.md', '# synthetic criteria fixture\n');
+    write(priv, POLICY_PATH, POLICY_FIXTURE);
     write(priv, 'package-lock.json', json({ name: 'fixture-root', lockfileVersion: 3, packages: {} }));
-    write(priv, 'docs/security-verification/ebsa-001/approval.json', APPROVAL_FIXTURE);
+    write(priv, APPROVAL_PATH, APPROVAL_FIXTURE);
     write(priv, 'private/notes.md', 'private development notes\n');
     write(priv, '.github/workflows/ci.yml', 'jobs:\n  test:\n    runs-on: ubuntu-24.04\n');
     write(priv, '.github/workflows/self-hosted-linux.yml', 'jobs:\n  test:\n    runs-on: [self-hosted, Linux]\n');
@@ -254,7 +253,7 @@ export function useSplitReleaseFixture({ fullCheck }) {
       write(priv, `${dirOf(m.name)}/package.json`, json(m));
       write(priv, `${dirOf(m.name)}/index.js`, `module.exports = ${JSON.stringify(m.name)};\n`);
     }
-    for (const f of RELEASE_SCRIPTS) write(priv, `scripts/release/${f}`, f === 'ebsa.mjs' ? fullCheckBytes : readFileSync(join(repoRoot, 'scripts', 'release', f)));
+    for (const f of RELEASE_SCRIPTS) write(priv, `scripts/release/${f}`, f === 'authorization.private.mjs' ? fullCheckBytes : readFileSync(join(repoRoot, 'scripts', 'release', f)));
     write(priv, DESTINATION_PATH, json(FIXTURE_DESTINATION));
     R = commitAll(priv, 'release commit');
     R = approveFixtureRelease(R);
@@ -310,14 +309,11 @@ export function signedCommitAll(dir, key, message = 'signed change') {
   git(dir, '-c', 'gpg.format=ssh', '-c', `gpg.ssh.program=${keygen}`, '-c', `user.signingkey=${key}`, 'commit', '-q', '-S', '--allow-empty', '-m', message);
   return git(dir, 'rev-parse', 'HEAD');
 }
-/** The dated decision record, beside the evidence root; built from APPROVAL_PATH, so no unpublished path is spelled here. */
-export const DECISIONS_FIXTURE_PATH = posix.join(posix.dirname(posix.dirname(APPROVAL_PATH)), 'OWNER_DECISIONS.md');
-
 /**
  * TEST FIXTURE, under explicitly modelled authorization assumptions only: the fixture's owner key stands for the
  * owner's key, and commitSigners for SQLORBIT_EBSA_OWNER_SIGNERS. On top of `base`, it writes the owner's approval
- * manifest, with the A2 adoption record and the approval of the exception file for R's snapshot, and the dated decision
- * record, and commits them signed with that key. It adopts nothing real and approves no real exception.
+ * manifest, with the approval of the exception file for R's snapshot, and commits it signed with that key. It approves
+ * nothing real.
  */
 function approveFixtureRelease(base) {
   commitSigners = signerLine(owner, 'git');
@@ -327,19 +323,13 @@ function approveFixtureRelease(base) {
   const tarballs = packDir(join(work, 'approval-packed'), base);
   const first = runPrivacyGate({ repo: priv, commit: base, snapshot: dir, allowlist: ALLOWLIST, tarballs, references: PRIVACY_REFERENCES, scanners: fakeScanners(), local: NO_LOCAL_NAMES });
   const exceptions = fixtureExceptions(first);
-  // The candidate the fixture owner approved: `base`, an ancestor of the signed R, in the canonical form of the manifest.
-  const candidate = base;
   APPROVAL_FIXTURE = json({
     schema: 'fixture',
-    candidate: { commit: candidate },
     owner: {
       name: OWNER_NAME,
-      candidateApproval: { commit: candidate, date: ADOPTION_DATE },
-      splitReleaseAdoption: { amendment: SPLIT_AMENDMENT_ID, sha256: A2_SHA256, policySha256: sha256Of(Buffer.from(POLICY_FIXTURE)), release: { version: VERSION, tag: 'alpha' }, candidate, date: ADOPTION_DATE },
       privacyExceptions: { sha256: sha256Of(exceptions), snapshotTree: gitTreeId(sel.files), allowlistSha256: sha256Of(Buffer.from(ALLOWLIST)), date: ADOPTION_DATE },
     },
   });
   write(priv, APPROVAL_PATH, APPROVAL_FIXTURE);
-  write(priv, DECISIONS_FIXTURE_PATH, `# synthetic decisions fixture\n\n${ADOPTION_DATE}, ${OWNER_NAME}: adopted ${A2_PATH}, SHA-256 ${A2_SHA256}.\n`);
   return signedCommitAll(priv, owner, 'owner approval (test fixture)');
 }

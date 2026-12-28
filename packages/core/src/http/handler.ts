@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { SQLOrbit } from '../collector';
+import { onReset, type SQLOrbit } from '../collector';
 import { fingerprintDetails } from '../analysis/analyzer';
 import { assertOptionalFunction, ownOptions, SQLOrbitConfigError } from '../options';
 import { clientKey, cookieValues, LoginRateLimiter, RequestRateLimiter, SessionStore, tokenMatches, validateToken } from './auth';
@@ -244,8 +244,8 @@ function readToken(body: unknown): unknown {
   return undefined;
 }
 
-/** A successful statement's fingerprint (16 hex digits) or a failed statement's ("x" and 32 hex digits). */
-const FINGERPRINT_RE = /^(?:[0-9a-f]{16}|x[0-9a-f]{32})$/;
+/** A successful statement's fingerprint (16 hex digits; "r" and 16 under restricted capture, M4) or a failed statement's ("x" and 32 hex digits). */
+const FINGERPRINT_RE = /^(?:r?[0-9a-f]{16}|x[0-9a-f]{32})$/;
 const REQUEST_ID_RE = /^[0-9a-z]{1,8}-[0-9a-z]{1,13}$/;
 const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -362,7 +362,12 @@ export class DashboardHandler {
     if (!Number.isInteger(burst) || burst < 1) throw new SQLOrbitConfigError('apiRateLimit.burst must be a positive integer');
     if (!Number.isFinite(perSecond) || perSecond <= 0) throw new SQLOrbitConfigError('apiRateLimit.perSecond must be a positive number');
     this.apiLimiter = new RequestRateLimiter(burst, perSecond);
+    // A reset discards the data the cached body was built from: it must not stay in memory until the next snapshot request (PRD-17).
+    const offReset = onReset(lens, () => {
+      this.snapshotCache = undefined;
+    });
     lens.onClose(() => {
+      offReset();
       this.snapshotCache = undefined;
       this.apiLimiter.clear();
     });

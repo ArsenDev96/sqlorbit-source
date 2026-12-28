@@ -1,47 +1,37 @@
-# Publishes the 13 @sqlorbit packages to npm. PREPARED, NOT ENABLED (release gate G3).
+# Publishes the 13 @sqlorbit packages to npm from the public release repository.
 #
-# The publish job is disabled (`if: ${{ false }}`), so this workflow cannot publish. Enabling it is a
-# manual, reviewed owner step: RELEASING.md, "Enabling the release workflow". Even when enabled, the
-# release script refuses to publish while a release gate is open, a package is private, the repository
-# is private (no provenance), or the inputs do not name the checked-out commit and the lockstep version.
-# It also refuses unless EBSA-001 verifies (EBSA-001.md section 7; scripts/release/ebsa.mjs): an approval manifest in
-# the release commit, evidence for E1 to E10 bound to the candidate commit by SHA-256, and a release commit signed by
-# a key in the repository variable SQLORBIT_EBSA_OWNER_SIGNERS, which only the repository owner can set. A status
-# document edited to read "Closed" is not enough. No workflow input can supply or skip any of this.
+# The publish job runs only when dispatched on main, behind the protected `npm-release` environment (required
+# reviewers). The release script refuses to publish without the owner-signed release binding of exactly this commit
+# (release-binding/binding.json, checked against the keys in the repository variable SQLORBIT_EBSA_OWNER_SIGNERS, which
+# only the repository owner can set), a CI run of exactly this commit with every required job successful, a public
+# repository (provenance), and inputs that name the checked-out commit and the lockstep version. No workflow input can supply or skip any of this.
 #
 # Trigger: only by hand (workflow_dispatch), with the approved version, the exact approved commit and a
 # typed confirmation. No push, tag, pull request, schedule or other workflow starts it.
 #
 # Jobs, each with only the permissions it needs:
-#   preflight  contents, actions: read. Commit, version, exact internal pins, release gates
-#              (RELEASE_CRITERIA.md), commit on main, public repository, a successful CI run of
-#              exactly this commit (G13). No secrets, no OIDC.
+#   preflight  contents, actions: read. Commit, version, exact internal pins, signed binding, commit on main, public
+#              repository, a CI run of exactly this commit with every required job successful. No secrets, no OIDC.
 #   build      contents: read. `npm ci` and the build run here, in the only job that runs install
 #              scripts; packs the 13 tarballs in dependency order, records their SHA-256 and checks
 #              the registry (read only) for versions already there.
-#   verify     contents: read. No install, no cache, no token. In a public release repository (the commit
-#              carries release-binding/binding.json), checks the owner-signed binding against a clean
-#              checkout and the build job's tarballs against the bound values, bit for bit: the hosted
-#              rebuild (scripts/release/snapshot.mjs verify). Elsewhere it reports that there is no binding.
+#   verify     contents: read. No install, no cache, no token. Checks the owner-signed binding against a clean checkout
+#              and the build job's tarballs against the bound values, bit for bit: the hosted rebuild
+#              (scripts/release/snapshot.mjs verify).
 #   publish    contents: read, id-token: write; environment npm-release (required reviewers). No
 #              install, no cache, no token: verifies the tarballs against the build job's digest and
-#              publishes them with trusted publishing (OIDC) under the alpha tag, in dependency
+#              publishes them with trusted publishing (OIDC) under the dist-tag of the version, in dependency
 #              order. Restartable: versions already on npm with the same content are skipped.
 #
-# Split release (PREPARED, NOT ADOPTED): in a public, history-free release repository the preflight verifies the
-# release binding instead of EBSA-001's private evidence, and needs no private Git history; fetch-depth 0 there
-# fetches only the release repository's own public history. Publishing from a release binding is refused by
-# release.mjs (SPLIT_PUBLICATION_ENABLED), whatever this workflow says, until a policy amendment is adopted.
 # Every job runs on a GitHub-hosted runner; a self-hosted runner must never serve a public repository.
-#
 # Third-party actions are pinned to commit SHAs (verified 2026-11-01; tests/ci/release-workflow.test.mjs).
-name: Release (disabled)
+name: Release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Approved version (X.Y.Z-alpha.N); all 13 manifests must already carry it
+        description: Approved version (X.Y.Z-alpha.N, X.Y.Z-beta.N or X.Y.Z); all 13 manifests must already carry it
         required: true
         type: string
       commit:
@@ -76,7 +66,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24.22.2'
-      - name: Release gates, version, commit and CI status
+      - name: Signed authorization, version, commit and CI status
         env:
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
@@ -84,7 +74,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           SQLORBIT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           SQLORBIT_EBSA_OWNER_SIGNERS: ${{ vars.SQLORBIT_EBSA_OWNER_SIGNERS }}
-        run: node scripts/release/release.mjs preflight --version "$VERSION" --tag alpha --commit "$COMMIT" --confirm "$CONFIRM" --check-ci --require-branch main
+        run: node scripts/release/release.mjs preflight --version "$VERSION" --commit "$COMMIT" --confirm "$CONFIRM" --check-ci --require-branch main
 
   build:
     name: Build and pack
@@ -115,7 +105,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
           MANIFEST_SHA256: ${{ steps.pack.outputs.manifest-sha256 }}
-        run: node scripts/release/release.mjs publish --manifest release-tarballs/release-manifest.json --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" --tag alpha --commit "$COMMIT"
+        run: node scripts/release/release.mjs publish --manifest release-tarballs/release-manifest.json --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" --commit "$COMMIT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-tarballs
@@ -131,9 +121,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Full history: the verifier checks the snapshot commit's parent and ancestry (B15), and refuses a shallow checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -149,16 +141,16 @@ jobs:
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
           SQLORBIT_EBSA_OWNER_SIGNERS: ${{ vars.SQLORBIT_EBSA_OWNER_SIGNERS }}
-        run: node scripts/release/snapshot.mjs verify --snapshot . --tarballs "$RUNNER_TEMP/release-tarballs" --rebuilt "$RUNNER_TEMP/release-tarballs" --expect-version "$VERSION" --expect-tag alpha --expect-commit "$COMMIT"
-      - name: No release binding (single-repository release; the publish step runs EBSA-001)
+        run: node scripts/release/snapshot.mjs verify --snapshot . --tarballs "$RUNNER_TEMP/release-tarballs" --rebuilt "$RUNNER_TEMP/release-tarballs" --expect-version "$VERSION" --expect-commit "$COMMIT"
+      - name: No release binding (the publish step refuses without one)
         if: ${{ hashFiles('release-binding/binding.json') == '' }}
         run: echo "no release-binding/binding.json in this commit; nothing to verify here"
 
   publish:
     name: Publish to npm
     needs: [preflight, build]
-    # DISABLED. Publishing must stay impossible until the owner completes RELEASING.md, "Enabling the
-    # release workflow". Only then is this condition replaced by: github.ref == 'refs/heads/main'
+    # Main only. Publication also needs the preflight and build jobs, the environment's required reviewer and
+    # the release script's own checks.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -183,14 +175,14 @@ jobs:
         with:
           name: release-tarballs
           path: ${{ runner.temp }}/release-tarballs
-      - name: Publish under the alpha tag (trusted publishing, provenance)
+      - name: Publish under the version's dist-tag (trusted publishing, provenance)
         env:
           VERSION: ${{ inputs.version }}
           COMMIT: ${{ inputs.commit }}
           MANIFEST_SHA256: ${{ needs.build.outputs.manifest-sha256 }}
           SQLORBIT_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
           SQLORBIT_EBSA_OWNER_SIGNERS: ${{ vars.SQLORBIT_EBSA_OWNER_SIGNERS }}
-        run: node scripts/release/release.mjs publish --manifest "$RUNNER_TEMP/release-tarballs/release-manifest.json" --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" --tag alpha --commit "$COMMIT" --execute --report release-report.json
+        run: node scripts/release/release.mjs publish --manifest "$RUNNER_TEMP/release-tarballs/release-manifest.json" --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" --commit "$COMMIT" --execute --report release-report.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

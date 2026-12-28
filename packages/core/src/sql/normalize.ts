@@ -31,8 +31,8 @@ import { STATEMENT_WITHHELD_NOTE, applyStatementPolicy, nameEnd, postgresSetting
  */
 
 /**
- * The tokens made from one input. Well above what the default `maxInputLength` can produce, so it only bounds memory at raised limits. Beyond it the
- * input counts as truncated, as it does past `maxInputLength`.
+ * The tokens made from one input, those in its executable comments included. Well above what the default `maxInputLength` can produce, so it only bounds
+ * memory at raised limits. Beyond it the input counts as truncated, as it does past `maxInputLength`.
  */
 export const MAX_TOKENS = 100_000;
 
@@ -52,7 +52,7 @@ export interface NormalizedSql {
   /** 16 hex characters derived from `sql`. */
   fingerprint: string;
   statementType: StatementType;
-  /** True when the raw input exceeded `maxInputLength`. */
+  /** True when the raw input exceeded `maxInputLength` or MAX_TOKENS. */
   inputTruncated: boolean;
   /**
    * True when quoting was ambiguous (see `stringEnd`) and everything after the ambiguous literal
@@ -81,6 +81,11 @@ export interface RecordingRead {
    * structure is known. It holds values, so it is only ever hashed.
    */
   canonical: string | undefined;
+  /**
+   * The placeholders in `canonical` (`?`, `$1`, `?1`, `:name`, `@name`, `$name`, `#name`), in order, repeated ones each time.
+   * As the tokenizer read them: text in a literal, a comment or a quoted name is none.
+   */
+  bindings: readonly string[];
 }
 
 type TokenType = 'word' | 'qident' | 'placeholder' | 'punct' | 'var' | 'ellipsis';
@@ -250,16 +255,33 @@ function opensComment(input: string, from: number, to: number): boolean {
 }
 
 /**
+ * Whether the name of a MySQL/MariaDB user variable, or the host of an account, that starts at `from` (after its "@") may hold a "`" or a second "@". On a
+ * swe7 connection both are letters there, as "\ ] ^ { | } ~" are: `@a`b` is one name, so its "`" opens nothing, and what looks quoted after it is SQL with its
+ * literals. Elsewhere the name ends before them. The connection's character set cannot be seen, so nothing after such an "@" is kept. "@`" opens a quoted
+ * name, "@@" a system variable, and "[" ends reading, in every character set.
+ */
+function variableNameHazard(input: string, from: number): boolean {
+  const first = input.charCodeAt(from);
+  if (first === 64 || first === 96) return false;
+  for (let k = from; k < input.length; k++) {
+    const c = input.charCodeAt(k);
+    if (c === 64 || c === 96) return true;
+    if (!isWordPart(c) && c !== 46 && !(c >= 92 && c <= 94) && !(c >= 123 && c <= 126)) return false;
+  }
+  return false;
+}
+
+/**
  * Whether the body of a MySQL executable comment (`/*! … *\/`, MariaDB `/*M! … *\/`) or optimizer
  * hint (`/*+ … *\/`) may hide where it ends: the server lexes the body as SQL, so a quote, a line
  * comment ("#", "--"), a nested comment or a "[" (a quote under MariaDB's sql_mode=MSSQL) there can
- * contain the closing "*\/" without ending it.
+ * contain the closing "*\/" without ending it. A variable's name that swe7 may read on (variableNameHazard) ends reading there too.
  */
 function executableBodyHazard(input: string, from: number, to: number): boolean {
   if (hasQuote(input, from, to) || opensComment(input, from, to)) return true;
   for (let k = from; k < to; k++) {
     const c = input.charCodeAt(k);
-    if (c === 35 || c === 91 || (c === 45 && input.charCodeAt(k + 1) === 45)) return true;
+    if (c === 35 || c === 91 || (c === 45 && input.charCodeAt(k + 1) === 45) || (c === 64 && variableNameHazard(input, k + 1))) return true;
   }
   return false;
 }
@@ -299,11 +321,17 @@ function lineCommentEnd(input: string, start: number, ends: 'cr' | 'lf'): number
  * (SQLITE_OMIT_TCL_VARIABLE).
  *
  * The scan for the suffix's end is shared through `scan`: every "(" before the end found last
- * time ends at the same place, so "$a($a($a(…" is scanned once, not once per "(" (G1-03).
+ * time ends at the same place, so "$a($a($a(…" is scanned once, not once per "(" (G1-03). So is a
+ * run of ":", in which every ":" could start a parameter.
  */
 function sqliteVariableEnd(input: string, start: number, scan: ParenScan): number {
   const n = input.length;
   let i = start + 1;
+  // Inside a run of ":" read before: go to its end. With one ":" left over there, no name follows this one.
+  if (start < scan.colons) {
+    if ((scan.colons - i) % 2 === 1) return start;
+    i = scan.colons;
+  }
   let named = false;
   while (i < n) {
     const c = input.charCodeAt(i);
@@ -328,16 +356,24 @@ function sqliteVariableEnd(input: string, start: number, scan: ParenScan): numbe
       return input.charCodeAt(scan.end) === 41 ? scan.end + 1 : i;
     } else break;
   }
-  return named ? i : start;
+  if (named) return i;
+  // Only ":" was read, in pairs. One may be left.
+  scan.colons = input.charCodeAt(i) === 58 ? i + 1 : i;
+  return start;
 }
 
-/** End of the last scan for a Tcl-style suffix (first space or ")" after its "("), and the last quote character before it. */
+/**
+ * End of the last scan for a Tcl-style suffix (first space or ")" after its "("), and the last quote character before it.
+ * `colons`: end of the last run of ":" read without finding a name.
+ */
 interface ParenScan {
   end: number;
   lastQuote: number;
+  colons: number;
 }
 
-function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; remainderRedacted: boolean; executableBodies: ExecutableBody[]; limited: boolean } {
+/** `budget`: the tokens this call may make. The body of an executable comment gets what its statement has left, so MAX_TOKENS holds for both together. */
+function tokenize(input: string, dialect: PolicyDialect, budget = MAX_TOKENS): { tokens: Token[]; remainderRedacted: boolean; executableBodies: ExecutableBody[]; limited: boolean } {
   const tokens: Token[] = [];
   const executableBodies: ExecutableBody[] = [];
   const n = input.length;
@@ -351,7 +387,7 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
   let i = 0;
   let spaced = false;
   let remainderRedacted = false;
-  const parenScan: ParenScan = { end: -1, lastQuote: -1 };
+  const parenScan: ParenScan = { end: -1, lastQuote: -1, colons: -1 };
 
   const push = (type: TokenType, text: string, raw?: string): void => {
     // Fold a unary sign into a following numeric placeholder: "= -5" -> "= ?".
@@ -376,7 +412,7 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
   };
 
   while (i < n) {
-    if (tokens.length + bodyTokens >= MAX_TOKENS) {
+    if (tokens.length + bodyTokens >= budget) {
       limited = true;
       break;
     }
@@ -396,9 +432,15 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
     // dropped text may open a literal that continues after it: the rest is redacted.
     if (ch === '-' && input[i + 1] === '-') {
       const after = input.charCodeAt(i + 2);
-      // MySQL/MariaDB start a comment when "--" is followed by whitespace, a control character
-      // (DEL included) or end of input; elsewhere "--" always starts a comment.
-      const everywhere = i + 2 >= n || after <= 0x20 || after === 0x7f;
+      // MySQL/MariaDB start a comment when "--" is followed by whitespace, a control character or end
+      // of input; elsewhere "--" always starts a comment. Whether DEL is a control character depends
+      // on the client character set there (in cp1251 and seven others it is not), which cannot be
+      // seen: both readings agree up to this point, and nothing after it is kept.
+      if (mysql && after === 0x7f) {
+        remainderRedacted = true;
+        break;
+      }
+      const everywhere = i + 2 >= n || after <= 0x20;
       if (!mysql || everywhere) {
         i = lineCommentEnd(input, i, lineEnds);
         spaced = true;
@@ -428,10 +470,15 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
         const close = input.charCodeAt(end - 2) === 42 && input.charCodeAt(end - 1) === 47 ? end - 2 : end;
         let code = from;
         while (code < close && code - from < 6 && input.charCodeAt(code) >= 48 && input.charCodeAt(code) <= 57) code++;
-        const body = tokenize(input.slice(code - from >= 5 ? code : from, close), 'mysql').tokens;
-        if (body.length) {
-          executableBodies.push({ at: tokens.length, tokens: body });
-          bodyTokens += body.length;
+        const body = tokenize(input.slice(code - from >= 5 ? code : from, close), 'mysql', budget - tokens.length - bodyTokens);
+        if (body.tokens.length) {
+          executableBodies.push({ at: tokens.length, tokens: body.tokens });
+          bodyTokens += body.tokens.length;
+        }
+        // What ended the reading of the body early ends that of the statement: the rest of the body is unknown.
+        if (body.limited || body.remainderRedacted) {
+          ({ limited, remainderRedacted } = body);
+          break;
         }
       }
       i = end;
@@ -616,6 +663,10 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
 
     // @var, @@system_var (MySQL/MariaDB), only before a name: "@31337" is an operator and a number.
     // PostgreSQL "@" is always an operator.
+    if (ch === '@' && mysql && variableNameHazard(input, i + 1)) {
+      remainderRedacted = true;
+      break;
+    }
     if (ch === '@' && !postgres) {
       let j = i + 1;
       if (input[j] === '@') j++;
@@ -659,7 +710,7 @@ function tokenize(input: string, dialect: PolicyDialect): { tokens: Token[]; rem
 function isPlaceholderLike(token: Token | undefined): boolean {
   if (!token) return false;
   if (token.type === 'placeholder') return true;
-  return token.type === 'word' && (token.text === 'NULL' || token.text === 'DEFAULT' || token.text === 'TRUE' || token.text === 'FALSE');
+  return token.type === 'word' && token.text === 'DEFAULT';
 }
 
 /**
@@ -681,6 +732,30 @@ function matchPlaceholderGroup(tokens: Token[], start: number, allowKeywords: bo
     if (sep?.type === 'punct' && sep.text === ')') return i + 1;
     return -1;
   }
+}
+
+/** The words that a driver or an ORM writes unquoted for a value. */
+const BARE_VALUES = ['true', 'false', 'null'];
+
+/**
+ * SC-1, SC-3: an unquoted TRUE, FALSE or NULL is `?`, wherever it stands and with no exception. mysql2's query() and Sequelize write a Boolean, null
+ * or undefined parameter into the text as that word, and nothing tells it from one the application wrote: `a IS ?` with null is sent as `a IS NULL`.
+ * So a word of the statement's structure (`NOT NULL` in a table definition, `ON DELETE SET NULL`) and a qualified name (`t.true`) become `?` too:
+ * telling those apart by their surroundings kept a value (`CREATE TABLE t AS VALUES (NOT NULL)`), so nothing here looks at the surroundings.
+ * `\N` outside quotes is NULL as well (MariaDB, MySQL before 8.0), and no other use of a backslash there is valid. A quoted name is no word, so it
+ * stays. `cut`: the input was cut at `maxInputLength`, so its last word may be the start of one.
+ */
+function redactBareValues(tokens: Token[], cut: boolean): Token[] {
+  const out: Token[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i] as Token;
+    const word = t.type === 'word' ? t.text.toLowerCase() : undefined;
+    const partial = cut && i === tokens.length - 1 && word !== undefined && BARE_VALUES.some((v) => v.startsWith(word));
+    const backslash = isPunct(t, '\\');
+    out.push(backslash || partial || (word !== undefined && BARE_VALUES.includes(word)) ? { type: 'placeholder', text: '?', spaced: t.spaced } : t);
+    if (backslash && tokens[i + 1]?.type === 'word') i++;
+  }
+  return out;
 }
 
 /** Collapses IN (?, ?, ?) to IN (...) and multi-row VALUES (...), (...) to VALUES (...), ... */
@@ -1813,19 +1888,70 @@ export function normalizeSql(rawSql: string, options: NormalizeOptions = {}): No
 
 /** {@link normalizeSql}, with the literal-preserving text the collector hashes. Not exported from the package. */
 export function normalizeForRecording(rawSql: string, options: NormalizeOptions = {}, wantCanonical = true): RecordingRead {
+  try {
+    return readForRecording(rawSql, options, wantCanonical);
+  } finally {
+    // The rules below match RegExps against tokens, and a token is a slice of the raw statement: the last subject would keep the statement,
+    // literals included, reachable after the application dropped it (PRD-07).
+    forgetLastMatch();
+  }
+}
+
+const NO_SUBJECT = /(?:)/;
+
+/**
+ * Makes the empty string the subject V8 keeps for the RegExp legacy statics (`RegExp.input`, `$_`, `lastMatch`, `$1`…). Every successful match
+ * anywhere in the process replaces that subject and keeps it reachable until the next one, so a match over text taken from a statement or a URL
+ * would keep that text, and the string it was sliced from, alive after the application dropped it (PRD-07). Called after every rule that matches a
+ * RegExp against such text. Not exported from the package.
+ */
+export function forgetLastMatch(): void {
+  NO_SUBJECT.test('');
+}
+
+/**
+ * A copy of `text` that shares no storage with the strings it was built from. V8 keeps the parent of a slice (SlicedString) and both halves of a
+ * concatenation (ConsString) alive until the result is flattened, so `long.slice(0, n)` keeps all of `long`. Concatenating with a space and
+ * slicing it off again flattens into a new string of the result's own length. Not exported from the package.
+ */
+export function detachedCopy(text: string): string {
+  return ` ${text}`.slice(1);
+}
+
+const isSign = (code: number): boolean => code === 43 || code === 45;
+
+/** Is this placeholder token one that the application gave, and not a literal? A sign can be folded into it. */
+function isBinding(text: string, dialect: PolicyDialect): boolean {
+  const at = isSign(text.charCodeAt(0)) ? 1 : 0;
+  const next = text.charCodeAt(at + 1);
+  switch (text.charCodeAt(at)) {
+    case 63: // "?", "?1", and "??", mysql2's placeholder for an identifier
+    case 36: // "$1", "$name"; in PostgreSQL "$tag$…$tag$" is a literal
+      return dialect !== 'postgres' || isDigit(next);
+    case 58: // ":name"
+    case 64: // "@name"
+    case 35: // "#name"
+      return true;
+    default:
+      return false;
+  }
+}
+
+function readForRecording(rawSql: string, options: NormalizeOptions, wantCanonical: boolean): RecordingRead {
   const dialect = options.dialect ?? 'generic';
   // No verified grammar, so no reading of the input at all: not its text, its length, its first word or its quoting. An engine can read a bare word
   // as text and need no ";" between statements (SQL Server: `INSERT t EXEC p word`, `SELECT 1 CREATE ROLE word`), so nothing here could tell safe from not.
-  if (dialect === 'generic') return { normalized: UNSUPPORTED_ENGINE_RESULT, canonical: undefined };
+  if (dialect === 'generic') return { normalized: UNSUPPORTED_ENGINE_RESULT, canonical: undefined, bindings: [] };
   const max = options.maxInputLength ?? 50_000;
   const cut = rawSql.length > max;
   let input = cut ? rawSql.slice(0, max) : rawSql;
   // R-1. This code reads characters; the server reads the bytes a driver made of them, in a character set this code cannot see. ASCII is the same bytes in every
-  // client character set the servers allow, and means the same apart from two cases: on swe7 "[ \ ] ^ { } ~" are letters (see MYSQL_SWE7_LETTERS), and in
-  // some DEL is no control character, though outside a literal or comment reading ends at it here as at one. What a non-ASCII character is depends on the driver and
+  // client character set the servers allow, and means the same apart from two cases: on swe7 "[ \ ] ^ { } ~" are letters (see MYSQL_SWE7_LETTERS; "|", "`" and "@" too, but only in the name of a user variable: see variableNameHazard), and in
+  // some DEL is no control character, so outside a literal or comment reading ends at it, directly after "--" too. What a non-ASCII character is depends on the driver and
   // the connection: whitespace or half of a multi-byte character, for two. So nothing after one is read, ever: no option, declaration or check can change
   // that, because no connection's effective character set can be observed for the life of the connection (SRC-01, K-1).
   const mysql = dialect === 'mysql';
+  // A match here makes the raw statement the last RegExp subject; normalizeForRecording() clears it when reading ends (PRD-07).
   const nonAscii = mysql ? input.search(/[^\x00-\x7f]/) : -1;
   const encodingUnverified = nonAscii !== -1;
   if (encodingUnverified) input = input.slice(0, nonAscii);
@@ -1836,10 +1962,11 @@ export function normalizeForRecording(rawSql: string, options: NormalizeOptions 
   // A statement whose head may be in an executable comment has no such word.
   const visible = mysql ? merged.filter((t) => !t.hidden) : merged;
   const statementType = merged[0]?.hidden ? 'OTHER' : statementTypeOf(visible);
-  const policy = applyStatementPolicy(merged, dialect);
+  const policy = applyStatementPolicy(merged, dialect, MAX_TOKENS);
   // The policy has dealt with every executable comment: nothing that is left can change what the visible tokens are, so the rules read those alone.
   const read = mysql ? policy.tokens.filter((t) => !t.hidden) : policy.tokens;
   let tokens = dialect === 'sqlite' ? redactSqliteDoubleQuoted(redactSqliteCastTypes(read)) : dialect === 'postgres' ? redactPostgresSettings(read) : redactMysqlSettings(read, tokenized.remainderRedacted || encodingUnverified || inputTruncated);
+  tokens = redactBareValues(tokens, cut);
   // Trailing semicolons do not change the statement.
   while (tokens.length && tokens[tokens.length - 1]?.type === 'punct' && tokens[tokens.length - 1]?.text === ';') tokens.pop();
   tokens = collapseLists(tokens);
@@ -1853,7 +1980,7 @@ export function normalizeForRecording(rawSql: string, options: NormalizeOptions 
   // Token texts are slices of the raw input, and V8 keeps a slice's whole parent string alive: a
   // statement that renders to one long token would otherwise keep the raw SQL (literals, comments)
   // reachable from the event store. Concatenating and slicing again yields a fresh copy.
-  sql = ` ${sql}`.slice(1);
+  sql = detachedCopy(sql);
   // A statement executable comments hid whole renders as nothing: one blank row for whatever they held.
   const emptied = sql === '' && merged.length > 0;
   if (emptied) sql = STATEMENT_WITHHELD_NOTE;
@@ -1863,11 +1990,16 @@ export function normalizeForRecording(rawSql: string, options: NormalizeOptions 
   const patternsReadable = !withheld && !inputTruncated && !policy.droppedComment;
   const normalized: NormalizedSql = { sql, fingerprint: fingerprintOf(sql), statementType, inputTruncated, remainderRedacted, classification: withheld ? 'withheld' : 'recognized', encodingUnverified, patternsReadable };
   let canonical: string | undefined;
+  const bindings: string[] = [];
   if (wantCanonical && patternsReadable && statementType === 'SELECT') {
     canonical = '';
-    for (const t of read) canonical += `${t.raw ?? t.text} `;
+    for (const t of read) {
+      const text = t.raw ?? t.text;
+      canonical += `${text} `;
+      if (t.type === 'placeholder' && isBinding(text, dialect)) bindings.push(isSign(text.charCodeAt(0)) ? text.slice(1) : text);
+    }
   }
-  return { normalized, canonical };
+  return { normalized, canonical, bindings };
 }
 
 const UNSUPPORTED_ENGINE_RESULT: NormalizedSql = Object.freeze({
@@ -1917,11 +2049,14 @@ export function errorFamilyForEngine(engine: string): SqlDialect {
   return dialectForEngine(e);
 }
 
-/** Truncates normalized SQL for storage/display without splitting a surrogate pair. */
+/**
+ * Truncates normalized SQL for storage/display without splitting a surrogate pair. A truncated result is a string of its own: a slice, or a
+ * concatenation not yet flattened, would keep the whole of `sql` alive for as long as the result is kept (PRD-01).
+ */
 export function truncateSql(sql: string, maxLength: number): { sql: string; truncated: boolean } {
   if (sql.length <= maxLength) return { sql, truncated: false };
   let end = maxLength;
   const code = sql.charCodeAt(end - 1);
   if (code >= 0xd800 && code <= 0xdbff) end--;
-  return { sql: `${sql.slice(0, end)}…`, truncated: true };
+  return { sql: detachedCopy(`${sql.slice(0, end)}…`), truncated: true };
 }

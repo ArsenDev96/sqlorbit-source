@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/drizzle",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Drizzle ORM instrumentation for SQLOrbit: SQL statement timing, failures and request attribution at the driver Drizzle uses (node-postgres, mysql2, better-sqlite3).",
   "license": "MIT",
   "repository": {
@@ -31,9 +31,9 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/mysql2": "0.1.0-alpha.1",
-    "@sqlorbit/pg": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/mysql2": "0.1.0-alpha.2",
+    "@sqlorbit/pg": "0.1.0-alpha.2"
   },
   "peerDependencies": {
     "drizzle-orm": "^0.45.2 || 1.0.0-rc.5"

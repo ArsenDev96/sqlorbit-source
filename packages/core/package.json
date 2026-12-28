@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/core",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Framework- and database-independent core of SQLOrbit: SQL normalization, redaction, bounded event storage, analysis and the dashboard HTTP handler.",
   "license": "MIT",
   "repository": {

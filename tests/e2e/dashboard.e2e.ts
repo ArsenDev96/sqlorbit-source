@@ -96,8 +96,31 @@ test.describe('SQLOrbit dashboard', () => {
     await expect(page.getByTestId('kpi-slow')).toHaveText(String(snap.summary.slowQueries));
     await expect(page.getByTestId('kpi-n1')).toHaveText(String(snap.summary.possibleNPlusOne));
     await expect(page.getByTestId('kpi-errors')).toHaveText(String(snap.summary.errorQueries));
+    // M4: the coverage notice appears exactly when the API says the data is incomplete (full capture here).
+    expect(snap.config.capture).toBe('full');
+    if (snap.coverage.complete) await expect(page.getByTestId('coverage')).toBeHidden();
+    else await expect(page.getByTestId('coverage')).toContainText('Incomplete data');
     // Exact expectations from the traffic above.
-    expect(snap.summary.slowQueries).toBe(2);
+    // Slow queries: a duration is wall-clock time, so on a loaded machine any statement can cross the threshold.
+    // The two SLEEP(0.3) statements of /slow must be slow, and every slow count must agree with the measured
+    // durations and add up to the total, instead of assuming that no other statement ever takes 200 ms.
+    const threshold = snap.config.slowQueryThresholdMs;
+    expect(threshold).toBe(200);
+    const sleeps = snap.fingerprints.filter((f) => /\bSLEEP\(/i.test(f.sql));
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toMatchObject({ count: 2, slowCount: 2, endpoints: [{ endpoint: 'GET /slow', count: 2 }] });
+    expect(sleeps[0]!.minMs).toBeGreaterThan(threshold);
+    expect(snap.endpoints.find((x) => x.endpoint === 'GET /slow')).toMatchObject({ queries: 2, slowQueries: 2 });
+    expect(snap.omitted.fingerprints).toBe(0);
+    expect(snap.fingerprints.reduce((n, f) => n + f.count, 0)).toBe(snap.summary.totalQueries);
+    for (const f of snap.fingerprints) {
+      // minMs and maxMs are rounded to 0.01 ms: only a strict comparison decides the classification.
+      if (f.maxMs < threshold) expect(f.slowCount, `${f.sql}: max ${f.maxMs} ms`).toBe(0);
+      if (f.minMs > threshold) expect(f.slowCount, `${f.sql}: min ${f.minMs} ms`).toBe(f.count);
+      expect(f.slowCount).toBeLessThanOrEqual(f.count);
+    }
+    expect(snap.summary.slowQueries).toBe(snap.fingerprints.reduce((n, f) => n + f.slowCount, 0));
+    expect(snap.summary.slowQueries).toBeGreaterThanOrEqual(2);
     expect(snap.summary.possibleNPlusOne).toBe(1);
     expect(snap.summary.errorQueries).toBe(2);
     expect(snap.summary.repeatedIdentical).toBe(1);

@@ -9,9 +9,9 @@
     "start": "node app.js"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/http": "0.1.0-alpha.1",
-    "@sqlorbit/sequelize": "0.1.0-alpha.1",
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/http": "0.1.0-alpha.2",
+    "@sqlorbit/sequelize": "0.1.0-alpha.2",
     "pg": "^8.11.0",
     "sequelize": "^6.37.8"
   }

@@ -1,7 +1,19 @@
 {
-  "schema": "sqlorbit-public-repository/1",
+  "schema": "sqlorbit-public-repository/2",
   "status": "VERIFIED",
   "url": "https://github.com/ArsenDev96/sqlorbit-source",
-  "verifiedOn": "2026-12-02",
-  "note": "VERIFIED by the owner on verifiedOn, at reduced assurance for 0.1.0-alpha.1 (D-2, D-9, G12): the repository exists and is public, issues and private vulnerability reporting are enabled, and the owner's access to its security advisories, notification settings and regular checking of private reports are recorded. Submission by an outside reporter and notification delivery are NOT tested. scripts/release/public-repository.mjs checks every package manifest against this file."
+  "verifiedOn": "2026-12-22",
+  "note": "VERIFIED by the owner on verifiedOn, at reduced assurance for 0.1.0-alpha.2 (D-2, G12, EBSA-001 A6 rule R3): the repository exists and is public, issues and private vulnerability reporting are enabled, and the owner's access to its security advisories, notification settings and regular checking of private reports are recorded. Submission by an outside reporter and notification delivery are NOT tested. scripts/release/public-repository.mjs checks every package manifest against this file.",
+  "history": {
+    "release": "0.1.0-alpha.2",
+    "status": "VERIFIED",
+    "parent": "1d4f877e9efc1356a1ef7d63e454ee6e9e140c11",
+    "ancestors": [
+      "1d4f877e9efc1356a1ef7d63e454ee6e9e140c11",
+      "6da6534cbc08a0e35072463ce28d9948d1fdf82d",
+      "2f8c0787222c6ef7e5c2614b71dfca1c7cfd32f3",
+      "1f1eb1476e37fa0548ba4a9d5fe41d4b11fce941"
+    ],
+    "verifiedOn": "2026-12-23"
+  }
 }

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { SQLOrbit, RingBuffer, resolveOptions, SQLOrbitConfigError } from '@sqlorbit/core';
+import { getHeapSnapshot } from 'node:v8';
+import { SQLOrbit, RingBuffer, resolveOptions, SQLOrbitConfigError, normalizeSql, truncateSql } from '@sqlorbit/core';
 import { makeLens, record, request, silentLogger } from './helpers';
 
 describe('RingBuffer', () => {
@@ -47,9 +48,16 @@ describe('bounded event store', () => {
     assert.equal(ev.info.sqlTruncated, true);
   });
 
-  it('keeps heap growth bounded under a large event volume', () => {
+  it('keeps heap growth bounded under a large event volume', async () => {
     const lens = makeLens({ maxEvents: 2000, maxRequests: 500 });
-    const gc = (globalThis as { gc?: () => void }).gc;
+    // A full garbage collection without --expose-gc, which `npm test` does not pass (until M1.1 this test asserted nothing about memory
+    // there): V8 runs one before every heap snapshot. Each call also proves it collected: an object reachable only through a WeakRef is gone.
+    const gc = async (): Promise<void> => {
+      const probe = new WeakRef(((): object => ({ probe: true }))());
+      await new Promise((resolve) => setImmediate(resolve)); // a WeakRef keeps its target until the current job ends
+      for await (const chunk of getHeapSnapshot()) void chunk;
+      assert.equal(probe.deref(), undefined, 'the heap snapshot did not run a full garbage collection');
+    };
     const fill = (n: number) => {
       for (let i = 0; i < n; i++) {
         request(lens, 'GET', `/items/${i}`, '/items/:id', () => {
@@ -58,15 +66,14 @@ describe('bounded event store', () => {
       }
     };
     fill(20_000);
-    gc?.();
+    await gc();
     const baseline = process.memoryUsage().heapUsed;
     fill(100_000);
-    gc?.();
+    await gc();
     const growthMb = (process.memoryUsage().heapUsed - baseline) / 1024 / 1024;
     assert.equal(lens.store.eventCount, 2000);
     assert.equal(lens.store.requestCount, 500);
-    // Without --expose-gc the measurement is noisy; only assert when gc is available.
-    if (gc) assert.ok(growthMb < 10, `heap grew ${growthMb.toFixed(1)} MB after 100k more events`);
+    assert.ok(growthMb < 10, `heap grew ${growthMb.toFixed(1)} MB after 100k more events`);
   });
 
   it('reset() clears everything', () => {
@@ -153,5 +160,82 @@ describe('enablement defaults', () => {
     const evil = { toString() { throw new Error('nope'); } };
     assert.doesNotThrow(() => lens.record({ sql: evil as unknown as string, durationMs: 1, startedAt: Date.now(), engine: 'mariadb', source: 'test' }));
     assert.equal(lens.store.counters.internalErrors, 1);
+  });
+});
+
+/**
+ * PRD-01 (production readiness audit, milestone M1): the stored text of a statement longer than maxQueryLength was a cut that kept the
+ * whole normalized statement alive (heap evidence in retention.test.ts). What is stored, and what is derived from the whole statement,
+ * must be unchanged by the fix.
+ */
+describe('PRD-01: statements longer than maxQueryLength', () => {
+  const wide = (table: string, columns: number, tail = '') =>
+    `SELECT ${Array.from({ length: columns }, (_, i) => `${table}_column_${i}`).join(', ')} FROM ${table} WHERE id = ?${tail}`;
+
+  it('stores the first maxQueryLength characters and an ellipsis', () => {
+    const lens = makeLens({ maxQueryLength: 100 });
+    const sql = wide('orders', 200);
+    record(lens, sql);
+    const info = lens.store.getEvents()[0]!.info;
+    assert.equal(info.sql, `${normalizeSql(sql, { dialect: 'mysql' }).sql.slice(0, 100)}…`);
+    assert.equal(info.sqlTruncated, true);
+    assert.equal(info.textLimit, 'query-length');
+    record(lens, 'SELECT id FROM orders WHERE id = ?');
+    assert.equal(lens.store.getEvents()[1]!.info.sql, 'SELECT id FROM orders WHERE id = ?', 'a statement within the limit is stored whole');
+  });
+
+  it('truncateSql: unchanged results, a surrogate pair is never split', () => {
+    assert.deepEqual(truncateSql('SELECT 1', 100), { sql: 'SELECT 1', truncated: false });
+    assert.deepEqual(truncateSql('a'.repeat(101), 100), { sql: `${'a'.repeat(100)}…`, truncated: true });
+    assert.deepEqual(truncateSql(`${'a'.repeat(99)}\u{1F600}b`, 100), { sql: `${'a'.repeat(99)}…`, truncated: true });
+    assert.deepEqual(truncateSql(`${'a'.repeat(98)}\u{1F600}b`, 100), { sql: `${'a'.repeat(98)}\u{1F600}…`, truncated: true });
+  });
+
+  it('statements that differ only past the cut keep their own fingerprints and rows', () => {
+    const lens = makeLens({ maxQueryLength: 100 });
+    record(lens, wide('orders', 40, ' AND status = ?'));
+    record(lens, wide('orders', 40, ' AND kind = ?'));
+    record(lens, wide('orders', 40, ' AND kind = ?'));
+    const [a, b, c] = lens.store.getEvents().map((e) => e.info);
+    assert.equal(a!.sql, b!.sql, 'the stored texts are the same cut');
+    assert.notEqual(a!.fingerprint, b!.fingerprint);
+    assert.equal(b, c, 'the same statement shares its row');
+    assert.equal(lens.store.fingerprintCount, 2);
+    const rows = lens.snapshot().fingerprints.map((f) => [f.fingerprint, f.count]).sort();
+    assert.deepEqual(rows, [[a!.fingerprint, 1], [b!.fingerprint, 2]].sort());
+  });
+
+  it('paging is classified from the whole statement, past the cut', () => {
+    const lens = makeLens({ maxQueryLength: 100 });
+    record(lens, wide('pages', 40, ' ORDER BY id LIMIT ? OFFSET ?'), { params: [1, 10, 0] });
+    record(lens, wide('cursor', 40, ' AND id > ? ORDER BY id LIMIT ?'), { params: [1, 5, 10] });
+    record(lens, wide('plain', 40, ' ORDER BY id'), { params: [1] });
+    assert.deepEqual(lens.store.getEvents().map((e) => e.info.paging), ['offset', 'keyset', undefined]);
+  });
+
+  it('N+1 and repeated-identical detection read long statements as before', () => {
+    const lens = makeLens({ maxQueryLength: 100 });
+    const child = wide('comments', 60);
+    const setting = wide('settings', 60);
+    request(lens, 'GET', '/posts', '/posts', () => {
+      for (let id = 1; id <= 6; id++) record(lens, child, { params: [id] });
+      for (let i = 0; i < 6; i++) record(lens, setting, { params: ['theme'] });
+    });
+    // A pagination loop past the cut is not N+1.
+    request(lens, 'GET', '/export', '/export', () => {
+      for (let page = 0; page < 8; page++) record(lens, wide('exports', 60, ' ORDER BY id LIMIT ? OFFSET ?'), { params: [1, 100, page * 100] });
+    });
+    const summary = lens.snapshot().summary;
+    assert.equal(summary.possibleNPlusOne, 1);
+    assert.equal(summary.repeatedIdentical, 1);
+  });
+
+  it('many distinct long statements: one fingerprint per retained event at most, each stored text within the limit', () => {
+    const lens = makeLens({ maxQueryLength: 100, maxEvents: 50 });
+    for (let i = 0; i < 500; i++) record(lens, wide(`t${i}`, 30));
+    assert.equal(lens.store.eventCount, 50);
+    assert.equal(lens.store.fingerprintCount, 50);
+    assert.ok(lens.store.getEvents().every((e) => e.info.sql.length === 101 && e.info.sql.endsWith('…')));
+    assert.equal(lens.store.counters.evicted, 450);
   });
 });

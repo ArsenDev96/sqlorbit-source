@@ -2,6 +2,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import mysqlPromise from 'mysql2/promise';
+import Database from 'better-sqlite3';
 import { SQLOrbit, type Warning } from '@sqlorbit/core';
 import { instrumentPg } from '@sqlorbit/pg';
 import { instrumentMysql2 } from '@sqlorbit/mysql2';
@@ -128,4 +129,44 @@ describe('diagnostic integrity: live PostgreSQL through @sqlorbit/pg', { skip: p
     });
     assert.deepEqual(kinds(r.warnings), ['repeated-identical-query']);
   });
+});
+
+/**
+ * SQLite's numbered placeholders (`?1`, `$1`) in a paging clause. better-sqlite3 binds them from an object with the numbers as keys. No adapter
+ * reports such an object as the parameters, so the statement runs on the real driver and is recorded with what the driver accepted.
+ */
+describe('diagnostic integrity: live SQLite (better-sqlite3), numbered placeholders in the paging clause', () => {
+  let db: Database.Database;
+  before(() => {
+    db = new Database(':memory:');
+    db.exec('CREATE TABLE di_items (id INTEGER PRIMARY KEY, owner INTEGER)');
+    db.exec('INSERT INTO di_items VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2), (7, 3), (8, 4), (9, 5)');
+  });
+  after(() => {
+    db?.close();
+  });
+
+  function inRequest(sql: string, sets: Record<number, number>[]) {
+    const lens = new SQLOrbit({ enabled: true }, silentLogger, { NODE_ENV: 'test' });
+    const context = lens.beginRequest('GET', '/di');
+    const ids = sets.map((parameters) => {
+      const startedAt = Date.now();
+      const rows = db.prepare(sql).all(parameters) as { id: number }[];
+      const event = lens.record({ sql, parameters, engine: 'sqlite', source: 'better-sqlite3', startedAt, durationMs: 1, context });
+      assert.equal(event?.paramsIncomplete, undefined);
+      return rows.map((row) => row.id);
+    });
+    lens.endRequest(context, 200, '/di');
+    const out = { ids: ids.flat(), kinds: kinds(lens.snapshot().warnings) };
+    lens.close();
+    return out;
+  }
+
+  for (const sql of ['SELECT id FROM di_items WHERE owner = ?1 ORDER BY id LIMIT ?2 OFFSET ?3', 'SELECT id FROM di_items WHERE owner = $1 ORDER BY id LIMIT $2 OFFSET $3']) {
+    it(`a loop over pages is no N+1, and one over rows is: ${sql.slice(sql.indexOf('LIMIT'))}`, () => {
+      const five = [1, 2, 3, 4, 5];
+      assert.deepEqual(inRequest(sql, five.map((page) => ({ 1: 1, 2: 1, 3: page - 1 }))), { ids: [1, 2, 3, 4, 5], kinds: [] });
+      assert.deepEqual(inRequest(sql, five.map((owner) => ({ 1: owner, 2: 1, 3: 0 }))), { ids: [1, 6, 7, 8, 9], kinds: ['possible-n-plus-one'] });
+    });
+  }
 });

@@ -1,6 +1,6 @@
 {
   "name": "@sqlorbit/kysely",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Kysely instrumentation for SQLOrbit: SQL statement timing, failures and request attribution at Kysely's database-connection interface, without patching Kysely or its drivers.",
   "license": "MIT",
   "repository": {
@@ -31,7 +31,7 @@
     "node": "^22.0.0 || ^24.0.0"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1"
+    "@sqlorbit/core": "0.1.0-alpha.2"
   },
   "peerDependencies": {
     "kysely": "^0.28.17 || ^0.29.0"

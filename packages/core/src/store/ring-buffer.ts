@@ -25,6 +25,21 @@ export class RingBuffer<T> {
     return evicted;
   }
 
+  /** The oldest item, without removing it. */
+  peek(): T | undefined {
+    return this.length === 0 ? undefined : this.items[this.head];
+  }
+
+  /** Removes and returns the oldest item. */
+  shift(): T | undefined {
+    if (this.length === 0) return undefined;
+    const item = this.items[this.head];
+    this.items[this.head] = undefined;
+    this.head = (this.head + 1) % this.capacity;
+    this.length--;
+    return item;
+  }
+
   /** Oldest first. */
   toArray(): T[] {
     const out = new Array<T>(this.length);

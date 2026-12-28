@@ -9,9 +9,9 @@
     "start": "node app.js"
   },
   "dependencies": {
-    "@sqlorbit/core": "0.1.0-alpha.1",
-    "@sqlorbit/http": "0.1.0-alpha.1",
-    "@sqlorbit/kysely": "0.1.0-alpha.1",
+    "@sqlorbit/core": "0.1.0-alpha.2",
+    "@sqlorbit/http": "0.1.0-alpha.2",
+    "@sqlorbit/kysely": "0.1.0-alpha.2",
     "kysely": "^0.29.7",
     "pg": "^8.11.0"
   }

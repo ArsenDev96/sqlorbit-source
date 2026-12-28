@@ -8,9 +8,8 @@ the protected dashboard API. It has no runtime dependencies.
 SQLOrbit is a development-first diagnostic tool for Node.js: it is on by default only when
 `NODE_ENV` is `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
@@ -20,7 +19,7 @@ You always install core together with one database integration, and usually with
 dashboard:
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/pg@0.1.0-alpha.1
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/pg@0.1.0-alpha.2
 ```
 
 | Requirement | Version |
@@ -47,9 +46,19 @@ console.log(`SQLOrbit enabled: ${sqlOrbit.enabled}`); // true only when NODE_ENV
 sqlOrbit.close(); // removes every instrumentation and dashboard server; idempotent
 ```
 
-`createSQLOrbit(options)` takes, among others: `enabled`, `allowInProduction`,
-`slowQueryThresholdMs` (default 200), `maxEvents` / `maxRequests` (5000 / 2000), `sampleRate`,
-`ignoreQueries` and the N+1 thresholds. The full table is in the
+`createSQLOrbit(options)` takes, among others: `enabled`, `allowInProduction`, `profile` (`"production"`, experimental
+since M4, changes the defaults of the options you do not set and never enables SQLOrbit), `capture` (`"restricted"`
+retains no SQL text, no deterministic fingerprints and no request paths),
+`slowQueryThresholdMs` (default 200), `maxEvents` / `maxRequests` (5000 / 2000), `maxRetainedBytes`
+(a budget in accounted bytes for retained data, not a process-memory limit), `maxPendingQueries` (10 000
+adapter entries for queries in flight) and `maxPendingAgeMs` (their age limit, 15 min), `maxAnalysisBytes`
+(an estimated budget for building one analysis), `sampleRate`, `alwaysCaptureSlowAndFailed` with
+`exceptionalCapture` (at most 100 slow or failed queries per second from unsampled requests, bursts of 200),
+`overload` (suspends recording while the event loop, the heap or the query rate is over its threshold; off by
+default, on with the production profile),
+`ignoreQueries` and the N+1 thresholds. `sqlOrbit.resources()` reports the accounted bytes, the entries in
+flight, the collection state (`active` or `suspended`, and why), the counters of what was not retained and `coverage`
+(whether the data is complete, and if not why), without the dashboard. The full table is in the
 [main README](https://github.com/ArsenDev96/sqlorbit-source#options).
 
 ## Enabling

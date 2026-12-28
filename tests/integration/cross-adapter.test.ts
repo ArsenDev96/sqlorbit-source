@@ -22,11 +22,14 @@ import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import { knex } from 'knex';
 import { CompiledQuery, Kysely, MysqlDialect, PostgresDialect, SqliteDialect, sql } from 'kysely';
 import { createPool as createMysqlPool } from 'mysql2';
+import { createConnection, createPool as createPromisePool } from 'mysql2/promise';
 import pg from 'pg';
-import { QueryTypes, Sequelize } from 'sequelize';
+import { DataTypes, QueryTypes, Sequelize, type Options } from 'sequelize';
 import { PrismaMariaDb } from '@prisma/adapter-mariadb';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { DefaultLogger, type LoggerOptions } from '@mikro-orm/core';
+import { DefaultLogger, EntitySchema, type LoggerOptions } from '@mikro-orm/core';
+import { MikroORM as MariaDbMikroORM } from '@mikro-orm/mariadb';
+import { MikroORM as PostgreSqlMikroORM } from '@mikro-orm/postgresql';
 import { MYSQL_CLAIM, SQLOrbit, SQLOrbitConfigError, type QueryEvent, type RequestContext } from '@sqlorbit/core';
 import { drizzleInstrumentationStats, instrumentDrizzle } from '@sqlorbit/drizzle';
 import { createSQLOrbitHttp } from '@sqlorbit/http';
@@ -38,6 +41,7 @@ import { instrumentPg, pgInstrumentationStats } from '@sqlorbit/pg';
 import { instrumentPrisma } from '@sqlorbit/prisma';
 import { instrumentSequelize, sequelizeInstrumentationStats } from '@sqlorbit/sequelize';
 import { PG_SKIP_REASON, SKIP_REASON, randomToken, silentLogger, testDb, testPg } from '../support/db';
+import { findLiterals } from '../support/literal-scan';
 
 const GENERATED = process.env.SO_PRISMA_GENERATED ?? join(__dirname, '..', '..', '..', 'tests', '.prisma-generated');
 type Client = any;
@@ -1116,3 +1120,229 @@ describe('cross-adapter: isolation and lifecycle (PostgreSQL)', { skip: pgConf ?
   });
 });
 
+/**
+ * SC-1 on live servers: a Boolean or null parameter selects the right row, so the server read it as the value, and no output of SQLOrbit holds it. Row 1
+ * has the flag, row 2 has not, and in row 3 it is null. mysql2's query(), Drizzle on it, Sequelize, and MikroORM when its query logging shows parameters
+ * write the value into the text; the other routes keep a placeholder (controls).
+ */
+const BOOL_TABLE = 'so_bool';
+const BARE_VALUE = /\b(?:true|false|null)\b/i;
+const FLAGS = [true, false, null];
+/** A comparison that is true for null and null. */
+const MY_SELECT = `SELECT id FROM ${BOOL_TABLE} WHERE flag <=> `;
+const PG_SELECT = `SELECT id FROM ${BOOL_TABLE} WHERE flag IS NOT DISTINCT FROM `;
+type Ask = (flag: boolean | null) => Promise<Array<{ id: number }>>;
+/** `nullDiffers`: the ORM itself writes another statement for null (IS), so only its text is checked. */
+interface BoolRoute { name: string; nullDiffers?: true; open(lens: SQLOrbit): Promise<{ ask: Ask; close(): Promise<unknown> }> }
+
+/** Runs the three values through the route, each with a SQLOrbit of its own. */
+async function checkBoolean(route: BoolRoute): Promise<void> {
+  const shown: string[][] = [];
+  const kept: Record<string, string> = {}; // every value that leaked, with its statement
+  for (const flag of FLAGS) {
+    const lens = newLens();
+    const { ask, close } = await route.open(lens);
+    try {
+      const ctx = lens.beginRequest('GET', '/flags');
+      const rows = await lens.context.run(ctx, () => ask(flag));
+      lens.endRequest(ctx, 200, '/flags');
+      assert.deepEqual(rows.map((r) => Number(r.id)), [FLAGS.indexOf(flag) + 1], 'the application gets its row');
+      const mine = lens.store.getEvents().filter((e) => e.info.sql.includes(BOOL_TABLE));
+      assert.equal(mine.length, 1, 'recorded once');
+      const { fingerprint } = mine[0]!.info;
+      const hits = findLiterals({ events: lens.store.getEvents(), snapshot: lens.snapshot(), fingerprint: lens.fingerprint(fingerprint), request: lens.request(ctx.id) }, [BARE_VALUE]);
+      if (hits.length > 0) {
+        kept[String(flag)] = mine[0]!.info.sql;
+        continue;
+      }
+      assert.match(mine[0]!.info.sql, /flag[`"]? (?:=|<=>|IS|IS NOT DISTINCT FROM) \?/, 'the structure stays');
+      if (flag !== null || !route.nullDiffers) shown.push([mine[0]!.info.sql, fingerprint]);
+    } finally {
+      await close();
+      lens.close();
+    }
+  }
+  assert.deepEqual(kept, {}, 'no output holds a value');
+  for (const s of shown) assert.deepEqual(s, shown[0], 'the values cannot be told apart');
+}
+
+const sequelizeRoutes = (select: string, options: () => Options): BoolRoute[] => {
+  const open = (lens: SQLOrbit) => {
+    const db = new Sequelize({ logging: false, pool: { min: 0, max: 1 }, ...options() });
+    instrumentSequelize(db, lens);
+    return db;
+  };
+  return [
+    { name: 'Sequelize, replacements', async open(lens) {
+      const db = open(lens);
+      return { ask: (flag) => db.query<{ id: number }>(`${select}:flag`, { replacements: { flag }, type: QueryTypes.SELECT }), close: () => db.close() };
+    } },
+    { name: 'Sequelize, a replacement after IS', async open(lens) {
+      const db = open(lens);
+      return { ask: (flag) => db.query<{ id: number }>(`SELECT id FROM ${BOOL_TABLE} WHERE flag IS :flag`, { replacements: { flag }, type: QueryTypes.SELECT }), close: () => db.close() };
+    } },
+    { name: 'Sequelize, a model\'s where', nullDiffers: true, async open(lens) {
+      const db = open(lens);
+      const Flag = db.define('Flag', { id: { type: DataTypes.INTEGER, primaryKey: true }, flag: DataTypes.BOOLEAN }, { tableName: BOOL_TABLE, timestamps: false });
+      return { ask: async (flag) => (await Flag.findAll({ attributes: ['id'], where: { flag }, raw: true })) as unknown as Array<{ id: number }>, close: () => db.close() };
+    } },
+  ];
+};
+
+/** MikroORM hands its logger the text with the values in it when parameters are logged (`debug: true`). */
+const mikroRoute = (select: string, engine: string, init: (options: object) => Promise<unknown>): BoolRoute => ({ name: 'MikroORM, parameters logged', async open(lens) {
+  const so = instrumentMikroOrm(lens, { engine, loggerFactory: (o: LoggerOptions) => new DefaultLogger({ ...o, writer: () => undefined }) });
+  const Row = new EntitySchema<{ id: number }>({ name: 'BoolRow', tableName: BOOL_TABLE, properties: { id: { type: 'number', primary: true } } });
+  const orm = (await init({ entities: [Row], debug: true, loggerFactory: so.loggerFactory })) as { em: { fork(): { execute(sql: string, params: unknown[]): Promise<Array<{ id: number }>> } }; close(): Promise<void> };
+  return { ask: (flag) => orm.em.fork().execute(`${select}?`, [flag]), close: () => orm.close() };
+} });
+
+describe('SC-1: Boolean and null parameters on MariaDB and MySQL', { skip: myConf ? false : SKIP_REASON }, () => {
+  before(async () => {
+    const c = await createConnection(myOptions());
+    await c.query(`DROP TABLE IF EXISTS ${BOOL_TABLE}`);
+    await c.query(`CREATE TABLE ${BOOL_TABLE} (id INT PRIMARY KEY, flag BOOLEAN)`);
+    await c.query(`INSERT INTO ${BOOL_TABLE} VALUES (1, 1), (2, 0), (3, NULL)`);
+    await c.end();
+  });
+  after(async () => {
+    const c = await createConnection(myOptions());
+    await c.query(`DROP TABLE IF EXISTS ${BOOL_TABLE}`);
+    await c.end();
+  });
+
+  const direct = (how: 'query' | 'execute'): BoolRoute => ({ name: `mysql2 ${how}()`, async open(lens) {
+    instrumentMysql2(lens);
+    const c = await createConnection(myOptions());
+    return { ask: async (flag) => (how === 'query' ? await c.query(`${MY_SELECT}?`, [flag]) : await c.execute(`${MY_SELECT}?`, [flag]))[0] as Array<{ id: number }>, close: () => c.end() };
+  } });
+  const routes: BoolRoute[] = [
+    direct('query'),
+    direct('execute'),
+    { name: 'mysql2 query(), a parameter after IS', async open(lens) {
+      instrumentMysql2(lens);
+      const c = await createConnection(myOptions());
+      return { ask: async (flag) => (await c.query(`SELECT id FROM ${BOOL_TABLE} WHERE flag IS ?`, [flag]))[0] as Array<{ id: number }>, close: () => c.end() };
+    } },
+    { name: 'Drizzle', async open(lens) {
+      const pool = createPromisePool({ ...myOptions(), connectionLimit: 1 });
+      const db = drizzleMysql({ client: pool } as any);
+      instrumentDrizzle(db as never, lens);
+      return { ask: async (flag) => ((await db.execute(dsql`SELECT id FROM so_bool WHERE flag <=> ${flag}`)) as unknown as [Array<{ id: number }>])[0], close: () => pool.end() };
+    } },
+    { name: 'Knex with the mysql2 adapter', async open(lens) {
+      instrumentMysql2(lens);
+      const db = knex({ client: 'mysql2', connection: myOptions(), pool: { min: 0, max: 1 } });
+      instrumentKnex(db, lens);
+      return { ask: async (flag) => (await db.raw(`${MY_SELECT}?`, [flag as boolean]))[0] as Array<{ id: number }>, close: () => db.destroy() };
+    } },
+    { name: 'Kysely with the mysql2 adapter', async open(lens) {
+      instrumentMysql2(lens);
+      const pool = myPool(1);
+      const db = new Kysely<unknown>({ dialect: instrumentKysely(lens).dialect(new MysqlDialect({ pool })) });
+      return { ask: async (flag) => (await db.executeQuery<{ id: number }>(CompiledQuery.raw(`${MY_SELECT}?`, [flag]))).rows, close: () => db.destroy() };
+    } },
+    mikroRoute(MY_SELECT, 'mariadb', (o) => MariaDbMikroORM.init({ ...o, host: myConf!.host, port: myConf!.port, user: myConf!.username, password: myConf!.password, dbName: myConf!.database } as never)),
+    ...sequelizeRoutes(MY_SELECT, () => ({ dialect: 'mysql', host: myConf!.host, port: myConf!.port, username: myConf!.username, password: myConf!.password, database: myConf!.database })),
+  ];
+  for (const route of routes) it(route.name, () => checkBoolean(route));
+});
+
+describe('SC-1: Boolean and null parameters on PostgreSQL', { skip: pgConf ? false : PG_SKIP_REASON }, () => {
+  const run = async (...statements: string[]) => {
+    const c = new pg.Client({ ...pgConf! });
+    await c.connect();
+    for (const s of statements) await c.query(s);
+    await c.end();
+  };
+  before(() => run(`DROP TABLE IF EXISTS ${BOOL_TABLE}`, `CREATE TABLE ${BOOL_TABLE} (id INT PRIMARY KEY, flag BOOLEAN)`, `INSERT INTO ${BOOL_TABLE} VALUES (1, true), (2, false), (3, NULL)`));
+  after(() => run(`DROP TABLE IF EXISTS ${BOOL_TABLE}`));
+
+  const routes: BoolRoute[] = [
+    { name: 'pg', async open(lens) {
+      const pool = new pg.Pool({ ...pgConf!, max: 1 });
+      instrumentPg(pool, lens);
+      return { ask: async (flag) => (await pool.query(`${PG_SELECT}$1`, [flag])).rows as Array<{ id: number }>, close: () => pool.end() };
+    } },
+    mikroRoute(PG_SELECT, 'postgresql', (o) => PostgreSqlMikroORM.init({ ...o, host: pgConf!.host, port: pgConf!.port, user: pgConf!.user, password: pgConf!.password, dbName: pgConf!.database } as never)),
+    ...sequelizeRoutes(PG_SELECT, () => ({ dialect: 'postgres', host: pgConf!.host, port: pgConf!.port, username: pgConf!.user, password: pgConf!.password, database: pgConf!.database })),
+  ];
+  for (const route of routes) it(route.name, () => checkBoolean(route));
+});
+
+/**
+ * SC-3 on live servers, finding of the alpha.2 values assessment: CREATE TABLE … AS VALUES (NOT NULL) runs, stores a null, and no output holds the word.
+ * On MariaDB and MySQL the null is a parameter that mysql2's query() writes into the text (SC-1). Of the servers here only MariaDB reads `\N` as NULL.
+ */
+describe('SC-1, SC-3: a null in the rows of CREATE TABLE … AS VALUES', () => {
+  const TABLE = 'so_values';
+  /** Runs `create` as one request. It must be recorded once, as a success, with `expected` as its text and no value in any output. */
+  const check = async (lens: SQLOrbit, expected: string, create: () => Promise<unknown>) => {
+    const ctx = lens.beginRequest('GET', '/values');
+    await lens.context.run(ctx, create);
+    lens.endRequest(ctx, 200, '/values');
+    const mine = events(lens).filter((e) => e.info.sql.includes(TABLE));
+    assert.deepEqual(mine.map((e) => [e.success, e.info.sql]), [[true, expected]]);
+    assert.deepEqual(findLiterals({ events: events(lens), snapshot: lens.snapshot(), fingerprint: lens.fingerprint(mine[0]!.info.fingerprint), request: lens.request(ctx.id) }, [BARE_VALUE]), []);
+  };
+
+  it('PostgreSQL, pg', { skip: pgConf ? false : PG_SKIP_REASON }, async () => {
+    const lens = newLens();
+    const admin = new pg.Client({ ...pgConf! });
+    const pool = pgPool(1);
+    await admin.connect();
+    try {
+      await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
+      instrumentPg(pool, lens);
+      await check(lens, `CREATE TABLE ${TABLE} AS VALUES (NOT ?)`, () => pool.query(`CREATE TABLE ${TABLE} AS VALUES (NOT NULL)`));
+      assert.deepEqual((await admin.query(`SELECT column1 AS v FROM ${TABLE}`)).rows, [{ v: null }], 'the server read a value');
+    } finally {
+      await pool.end();
+      await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
+      await admin.end();
+      lens.close();
+    }
+  });
+
+  it('SQLite, better-sqlite3 through Kysely', async () => {
+    const lens = newLens();
+    const database = new Database(':memory:');
+    const db = new Kysely<unknown>({ dialect: instrumentKysely(lens).dialect(new SqliteDialect({ database })) });
+    try {
+      await check(lens, `CREATE TABLE ${TABLE} AS VALUES (NOT ?)`, () => db.executeQuery(CompiledQuery.raw(`CREATE TABLE ${TABLE} AS VALUES (NOT NULL)`)));
+      assert.deepEqual(database.prepare(`SELECT * FROM ${TABLE}`).raw().all(), [[null]], 'the engine read a value');
+    } finally {
+      await db.destroy();
+      lens.close();
+    }
+  });
+
+  it('MariaDB and MySQL, mysql2 query() with a null parameter', { skip: myConf ? false : SKIP_REASON }, async () => {
+    const admin = await createConnection(myOptions());
+    const c = await createConnection(myOptions());
+    try {
+      const [[{ v }]] = (await admin.query('SELECT VERSION() AS v')) as unknown as [[{ v: string }]];
+      const maria = /mariadb/i.test(v);
+      const row = maria ? '' : 'ROW';
+      const statements: Array<[string, unknown[], string]> = [[`CREATE TABLE ${TABLE} AS VALUES ${row}(NOT ?)`, [null], `CREATE TABLE ${TABLE} AS VALUES ${row}(NOT ?)`]];
+      if (maria) statements.push([`CREATE TABLE ${TABLE} AS SELECT \\N AS v`, [], `CREATE TABLE ${TABLE} AS SELECT ? AS v`]);
+      for (const [text, params, expected] of statements) {
+        await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
+        const lens = newLens();
+        const dispose = instrumentMysql2(lens);
+        try {
+          await check(lens, expected, () => c.query(text, params));
+        } finally {
+          dispose();
+          lens.close();
+        }
+        const [rows] = await admin.query({ sql: `SELECT * FROM ${TABLE}`, rowsAsArray: true });
+        assert.deepEqual(rows, [[null]], 'the server read a value');
+      }
+    } finally {
+      await c.end();
+      await admin.query(`DROP TABLE IF EXISTS ${TABLE}`);
+      await admin.end();
+    }
+  });
+});

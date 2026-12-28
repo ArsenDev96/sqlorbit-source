@@ -1,9 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { SQLOrbit, hashParameters, normalizeSql, type QueryEvent, type Warning } from '@sqlorbit/core';
-import { digestExecution } from '../src/params';
-import { withoutPaging } from '../src/analysis/paging';
-import { silentLogger } from './helpers';
+import { digestExecution as digestOfSet, parameterSet } from '../src/params';
+import { silentLogger, withoutPaging } from './helpers';
 
 /**
  * DI-1 to DI-4 and DI-6 (diagnostic integrity), A-1 and A-2 (cost), from the review of an earlier development commit. Each case is what failed there, next to the
@@ -23,6 +22,7 @@ function inRequest(engine: string, execs: Exec[], lens = lensOf()): { warnings: 
   lens.endRequest(ctx, 200, '/r');
   return { warnings: lens.snapshot().warnings, events: lens.store.getEvents(), lens };
 }
+const digestExecution = (sql: string, parameters: unknown) => digestOfSet(sql, parameterSet(parameters));
 const kinds = (w: Warning[]) => w.map((x) => x.kind);
 const six = (f: (i: number) => Exec): Exec[] => [1, 2, 3, 4, 5, 6].map(f);
 
@@ -189,7 +189,9 @@ describe('A-1: snapshot work is linear in a request\'s executions', () => {
   it('160,000 executions in one request, shapes in consecutive blocks of 2: about linear', () => {
     // The old cost was one indexOf over the request per shape: shapes x executions. Blocks of 2 make that n² / 4.
     const snapshotMs = (n: number) => {
-      const lens = lensOf({ maxEvents: n });
+      // The whole store is analyzed here (time is what is measured): since M3 the default maxAnalysisBytes would analyze the newest part of
+      // 160,000 events of 80,000 shapes only (partial analyses are tested in overload.test.ts).
+      const lens = lensOf({ maxEvents: n, maxAnalysisBytes: 1_073_741_824 });
       const ctx = lens.beginRequest('GET', '/a1');
       for (let i = 0; i < n; i++) lens.record({ sql: `SELECT c FROM t${Math.floor(i / 2)} WHERE id = $1`, parameters: [i], durationMs: 1, startedAt: clock++, engine: 'postgres', source: 'test', context: ctx });
       lens.endRequest(ctx, 200, '/a1');

@@ -232,8 +232,9 @@ export function postgresSettingsClause(tokens: Token[], kindAt: number, kind: st
  * SQLite's grammar takes any token as a virtual table's argument, ";" included, and hands the text to the module: finding F-3,
  * `USING mod(Server=h;Password=word)`. The module decides what they mean, and it may be anyone's, so the arguments of any module, built in
  * or not, are one `?`, up to the ")" that closes them whatever they hold. With no such ")" nothing after the "(" is known to be anything else.
+ * Never returns more than `maxTokens` tokens if it gets no more.
  */
-function collapseSqliteModuleArguments(tokens: Token[]): Token[] {
+function collapseSqliteModuleArguments(tokens: Token[], maxTokens: number): Token[] {
   let out: Token[] | undefined;
   let copied = 0;
   let start = 0;
@@ -266,8 +267,11 @@ function collapseSqliteModuleArguments(tokens: Token[]): Token[] {
     }
     out ??= [];
     for (let j = copied; j <= open; j++) out.push(tokens[j] as Token);
-    out.push({ type: 'placeholder', text: '?', spaced: false }, { type: 'punct', text: ')', spaced: false });
     copied = close === -1 ? tokens.length : close + 1;
+    // The only place where tokens are added: with no ")", two stand for what follows the "(", which may be one token or none. If they do not fit,
+    // the statement ends at its "(". No form in clause-grammar.ts ends there, so it is withheld.
+    if (close === -1 && out.length + 2 > maxTokens) break;
+    out.push({ type: 'placeholder', text: '?', spaced: false }, { type: 'punct', text: ')', spaced: false });
     if (close === -1) break;
     i = close;
   }
@@ -280,9 +284,12 @@ function collapseSqliteModuleArguments(tokens: Token[]): Token[] {
 // it decides whether the engine reads the rest at all (R-3).
 const COMMENT_MODIFIERS = words('sql_no_cache sql_cache sql_calc_found_rows sql_small_result sql_big_result sql_buffer_result straight_join high_priority low_priority delayed quick ignore temporary unique online offline');
 
-/** Applies the policy to a whole input: statement by statement, up to the first that is withheld. Linear: each token is visited a fixed number of times. */
-export function applyStatementPolicy(input: Token[], dialect: PolicyDialect): PolicyResult {
-  const tokens = dialect === 'sqlite' ? collapseSqliteModuleArguments(input) : input;
+/**
+ * Applies the policy to a whole input: statement by statement, up to the first that is withheld. Linear: each token is visited a fixed number of times.
+ * `maxTokens`: the limit `input` was made under. It holds here too.
+ */
+export function applyStatementPolicy(input: Token[], dialect: PolicyDialect, maxTokens: number): PolicyResult {
+  const tokens = dialect === 'sqlite' ? collapseSqliteModuleArguments(input, maxTokens) : input;
   let out: Token[] | undefined;
   const dropped: Array<[number, number]> = [];
   let droppedComment = false;

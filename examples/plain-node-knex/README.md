@@ -11,7 +11,7 @@ framework, no NestJS. It has endpoints that produce what the dashboard should sh
 | `GET /slow` | a slow query (threshold 100 ms) |
 | `GET /transfer` | queries inside a transaction |
 
-This application installs the published `0.1.0-alpha.1` packages, so it runs outside this
+This application installs the published `0.1.0-alpha.2` packages, so it runs outside this
 repository: copy the folder, run `npm install` and start it against PostgreSQL. The
 project's own test, `npm run test:standalone:knex`, installs it from packed tarballs instead. In bash
 (in PowerShell, set each variable with `$env:NAME = '…'` instead of `export`):

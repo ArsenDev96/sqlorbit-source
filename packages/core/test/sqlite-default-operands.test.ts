@@ -32,7 +32,7 @@ describe('SRC-01-D1: SQLite DEFAULT <id> is a value', () => {
       [`CREATE TABLE d (a DEFAULT ${MARK})`, 'CREATE TABLE d (a DEFAULT ?)'],
       [`CREATE TABLE d (a DEFAULT [${MARK}])`, 'CREATE TABLE d (a DEFAULT ?)'],
       [`CREATE TABLE d (a DEFAULT \`${MARK}\`)`, 'CREATE TABLE d (a DEFAULT ?)'],
-      [`CREATE TABLE d (a TEXT NOT NULL DEFAULT ${MARK} UNIQUE, "b")`, 'CREATE TABLE d (a TEXT NOT NULL DEFAULT ? UNIQUE, "b")'],
+      [`CREATE TABLE d (a TEXT NOT NULL DEFAULT ${MARK} UNIQUE, "b")`, 'CREATE TABLE d (a TEXT NOT ? DEFAULT ? UNIQUE, "b")'],
       [`CREATE TEMP TABLE d (a DEFAULT ${MARK}, b DEFAULT ${MARK})`, 'CREATE TEMP TABLE d (a DEFAULT ?, b DEFAULT ?)'],
       [`ALTER TABLE d ADD COLUMN a DEFAULT ${MARK}`, 'ALTER TABLE d ADD COLUMN a DEFAULT ?'],
       [`ALTER TABLE d ADD a TEXT DEFAULT [${MARK}]`, 'ALTER TABLE d ADD a TEXT DEFAULT ?'],
@@ -48,9 +48,7 @@ describe('SRC-01-D1: SQLite DEFAULT <id> is a value', () => {
 
   it('keeps what is not data: constants, DEFAULT VALUES, SET DEFAULT, names around it', () => {
     const unchanged = [
-      'CREATE TABLE d (a DEFAULT NULL, b DEFAULT TRUE, c DEFAULT FALSE)',
       'CREATE TABLE d (a DEFAULT CURRENT_TIME, b DEFAULT CURRENT_DATE, c DEFAULT CURRENT_TIMESTAMP)',
-      'CREATE TABLE d (a DEFAULT - NULL)',
       'INSERT INTO d DEFAULT VALUES',
       'REPLACE INTO d DEFAULT VALUES',
       'CREATE TABLE d (a REFERENCES p ON DELETE SET DEFAULT)',
@@ -59,6 +57,9 @@ describe('SRC-01-D1: SQLite DEFAULT <id> is a value', () => {
       'CREATE TABLE d ("a" TEXT, "b" INTEGER, PRIMARY KEY ("a"))',
     ];
     for (const sql of unchanged) assert.equal(sqlite(sql), sql);
+    // SC-1: the values a driver writes unquoted.
+    assert.equal(sqlite('CREATE TABLE d (a DEFAULT NULL, b DEFAULT TRUE, c DEFAULT FALSE)'), 'CREATE TABLE d (a DEFAULT ?, b DEFAULT ?, c DEFAULT ?)');
+    assert.equal(sqlite('CREATE TABLE d (a DEFAULT - NULL)'), 'CREATE TABLE d (a DEFAULT - ?)');
     // A literal or an expression keeps its existing treatment.
     assert.equal(sqlite("CREATE TABLE d (a DEFAULT 'x', b DEFAULT 5, c DEFAULT (1 + 2))"), 'CREATE TABLE d (a DEFAULT ?, b DEFAULT ?, c DEFAULT (? + ?))');
   });
@@ -111,7 +112,8 @@ describe('SRC-01-D1: SQLite DEFAULT <id> is a value', () => {
     const fp = (sql: string) => normalizeSql(sql, { dialect: 'sqlite' }).fingerprint;
     assert.equal(fp('CREATE TABLE d (a DEFAULT one)'), fp('CREATE TABLE d (a DEFAULT two)'));
     assert.equal(fp('CREATE TABLE d (a DEFAULT one)'), fp("CREATE TABLE d (a DEFAULT 'three')"));
-    assert.notEqual(fp('CREATE TABLE d (a DEFAULT one)'), fp('CREATE TABLE d (a DEFAULT NULL)'));
+    assert.equal(fp('CREATE TABLE d (a DEFAULT one)'), fp('CREATE TABLE d (a DEFAULT NULL)')); // SC-1: NULL is a value too
+    assert.notEqual(fp('CREATE TABLE d (a DEFAULT one)'), fp('CREATE TABLE d (a DEFAULT CURRENT_DATE)'));
   });
 });
 

@@ -23,11 +23,22 @@ export interface SQLOrbitModuleOptions {
   /** Collector options, used only when `sqlOrbit` is omitted. */
   options?: SQLOrbitOptions;
   /**
-   * Dashboard authentication. Required whenever SQLOrbit is enabled: provide
-   * `token` (a random secret, e.g. from an environment variable) and/or
-   * `authorize` (your application's own check). There is no default password.
+   * Serve the dashboard (M4, PRD-05). `false`: request tracking only. No dashboard controller, handler, files,
+   * authentication, sessions or limiters are created, `auth` is not required and no route is registered: the module
+   * only applies the middleware that opens a request scope for every request. Read the diagnostics with the injected
+   * instance's `snapshot()` and `resources()`.
+   *
+   * Default: true, but false when the SQLOrbit instance uses `profile: "production"`: there the dashboard needs an
+   * explicit `dashboard: true`, with every protection below unchanged and the same restricted data as the
+   * programmatic API (SECURITY.md).
    */
-  auth: DashboardAuthOptions;
+  dashboard?: boolean;
+  /**
+   * Dashboard authentication. Required whenever SQLOrbit is enabled and the dashboard is served: provide
+   * `token` (a random secret, e.g. from an environment variable) and/or
+   * `authorize` (your application's own check). There is no default password. Not used with `dashboard: false`.
+   */
+  auth?: DashboardAuthOptions;
   /**
    * Host names the dashboard answers to (the Host header, compared exactly, with an optional
    * port), e.g. `["dashboard.example.com"]`. Default: loopback only (`localhost`, `127.0.0.1`,
@@ -59,6 +70,30 @@ export interface SQLOrbitModuleOptions {
 }
 
 const PATH_RE = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/;
+
+/**
+ * The major version of the installed `@nestjs/platform-express` (a peer dependency), from its manifest, or undefined when
+ * it cannot be read (for example in a bundle without it).
+ */
+function platformExpressMajor(): number | undefined {
+  try {
+    const version: unknown = (require('@nestjs/platform-express/package.json') as { version?: unknown }).version;
+    const major = typeof version === 'string' ? Number.parseInt(version, 10) : Number.NaN;
+    return Number.isInteger(major) ? major : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * @internal Route path for every path below `mount`, in the syntax of the Express version the NestJS platform uses (M5.2). NestJS 11
+ * runs Express 5, which needs a named wildcard (`/*path`; Nest rewrites a bare `*` there, with a warning). NestJS 10 runs
+ * Express 4, whose bare `*` matches any rest of the path, while `*path` would match only paths that end in "path". Any
+ * version other than 10, or none read, gets the NestJS 11 form.
+ */
+export function belowMountRoute(mount: string, major: number | undefined = platformExpressMajor()): string {
+  return major === 10 ? `${mount}/*` : `${mount}/*path`;
+}
 
 /**
  * `guards`, `decorators` and `imports` as own, dense copies of the expected kind (G1 verification
@@ -110,6 +145,12 @@ export class SQLOrbitModule implements NestModule {
       throw new SQLOrbitConfigError(`path must contain only letters, digits, "_", "-" and "/" separators (got ${typeof path === 'string' ? `"${path}"` : `a ${typeof path}`})`);
     }
     const { guards, decorators, imports } = moduleCollections(moduleOptions);
+    const dashboardOption: unknown = moduleOptions.dashboard;
+    if (dashboardOption !== undefined && typeof dashboardOption !== 'boolean') {
+      throw new SQLOrbitConfigError(`dashboard must be true or false (got ${dashboardOption === null ? 'null' : `a ${typeof dashboardOption}`})`);
+    }
+    // M4 (PRD-05): off by default under the production profile, and off whenever `dashboard: false`.
+    const serveDashboard = dashboardOption ?? lens.options.profile !== 'production';
 
     if (!lens.enabled) {
       logger.log(`SQLOrbit is disabled (${lens.options.disabledReason ?? 'disabled'}). No routes or hooks are registered.`);
@@ -119,6 +160,21 @@ export class SQLOrbitModule implements NestModule {
         providers: [
           { provide: SQLORBIT, useValue: lens },
           { provide: SQLORBIT_PATH, useValue: path },
+        ],
+        exports: [SQLORBIT],
+      };
+    }
+
+    if (!serveDashboard) {
+      // Tracking only: none of the dashboard's state is created, and no path is reserved for it (SQLORBIT_PATH is empty).
+      logger.log('SQLOrbit is enabled without a dashboard (dashboard: false or profile "production"): requests are tracked; no routes are registered.');
+      return {
+        module: SQLOrbitModule,
+        global: true,
+        providers: [
+          { provide: SQLORBIT, useValue: lens },
+          { provide: SQLORBIT_PATH, useValue: '' },
+          SQLOrbitContextMiddleware,
         ],
         exports: [SQLORBIT],
       };
@@ -146,8 +202,11 @@ export class SQLOrbitModule implements NestModule {
       },
     });
     logger.warn(
-      `SQLOrbit is enabled. Dashboard mounted at /${path}/ (protected). It records normalized SQL of this process in memory; ` +
-        'do not enable it in production unless you have reviewed SECURITY.md.',
+      lens.options.capture === 'restricted'
+        ? `SQLOrbit is enabled. Dashboard mounted at /${path}/ (protected; profile "${lens.options.profile}", capture "restricted": no SQL text or request paths are retained). ` +
+            'Review SECURITY.md before exposing it.'
+        : `SQLOrbit is enabled. Dashboard mounted at /${path}/ (protected). It records normalized SQL of this process in memory; ` +
+            'do not enable it in production unless you have reviewed SECURITY.md.',
     );
     const controller = createDashboardController(path, guards, decorators);
     return {
@@ -168,7 +227,14 @@ export class SQLOrbitModule implements NestModule {
   }
 
   configure(consumer: MiddlewareConsumer): void {
-    if (!this.lens.enabled || !this.dashboardController) return;
+    if (!this.lens.enabled) return;
+    if (this.dashboardController) this.configureDashboard(consumer);
+    // With or without the dashboard (M4, PRD-05): every request gets a scope.
+    consumer.apply(SQLOrbitContextMiddleware).forRoutes({ path: '*', method: RequestMethod.ALL });
+  }
+
+  private configureDashboard(consumer: MiddlewareConsumer): void {
+    if (!this.dashboardController) return;
     // Bound to the dashboard controller, Nest runs the dashboard's network and Host checks for
     // exactly its routes, with the global prefix and in any letter case, before any guard (G1-06).
     consumer.apply(SQLOrbitDashboardMiddleware).forRoutes(this.dashboardController);
@@ -178,8 +244,7 @@ export class SQLOrbitModule implements NestModule {
     if (this.mountPath) {
       consumer
         .apply(markDashboardRequest)
-        .forRoutes({ path: this.mountPath, method: RequestMethod.ALL }, { path: `${this.mountPath}/*path`, method: RequestMethod.ALL });
+        .forRoutes({ path: this.mountPath, method: RequestMethod.ALL }, { path: belowMountRoute(this.mountPath), method: RequestMethod.ALL });
     }
-    consumer.apply(SQLOrbitContextMiddleware).forRoutes({ path: '*', method: RequestMethod.ALL });
   }
 }

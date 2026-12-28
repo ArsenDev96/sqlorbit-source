@@ -8,15 +8,14 @@ and serves the dashboard under `/__sqlorbit/`, or on its own loopback port.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/pg@0.1.0-alpha.1 pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/pg@0.1.0-alpha.2 pg
 ```
 
 Replace `@sqlorbit/pg pg` with the integration and library you use. `@sqlorbit/dashboard` is
@@ -130,7 +129,8 @@ you also use `so.middleware()` or `so.trackRequest()`. Binding to anything but l
 
 | Option | Default | Meaning |
 |---|---|---|
-| `auth.token` / `auth.authorize` | none | At least one is required when SQLOrbit is enabled |
+| `dashboard` | `true` (`false` when the SQLOrbit instance uses `profile: "production"`) | `false`: request tracking only (M4). No dashboard handler, files, authentication, sessions or limiters are created, nothing below `path` is served or reserved, and `listen()` starts no server. `http.dashboard` tells whether it is served |
+| `auth.token` / `auth.authorize` | none | At least one is required when SQLOrbit is enabled and the dashboard is served |
 | `auth.sessionTtlMs` / `auth.cookieSecure` / `auth.maxFailedLogins` | 8 h / auto / 10 | Session settings: an integer from 1 000 ms to 7 days / auto, true or false / an integer from 1 to 1 000. Other values refuse to start. `auto` follows Express's `req.secure` (`trust proxy`) or the TLS socket; behind a TLS proxy without Express, set `cookieSecure: true` |
 | `allowRemote` | `false` | Serve dashboard requests that are not local. By default, the middleware and every `listen()` server refuse a connection whose peer address is not loopback, or that carries a proxy forwarding header, with 403 before anything else. Needed in Docker, behind a reverse proxy or tunnel, and for remote use; restrict who can reach the dashboard first ([Remote access](#remote-access)) |
 | `allowedHosts` | `localhost`, `127.0.0.1`, `[::1]` | Host names the dashboard answers to; replaces the default. An array without holes; invalid or missing entries refuse to start |

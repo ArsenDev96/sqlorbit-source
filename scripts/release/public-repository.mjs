@@ -6,27 +6,41 @@
  *
  *   node scripts/release/public-repository.mjs check   [--release] [--repo DIR]
  *   node scripts/release/public-repository.mjs rewrite --from URL [--repo DIR]
+ *   node scripts/release/public-repository.mjs history --version V --public DIR --tip SHA --date YYYY-MM-DD [--repo DIR]
  *
  * - The file (schema sqlorbit-public-repository/1) has exactly the fields schema, status, url, verifiedOn and note.
  *   `url` is https://github.com/OWNER/NAME, without ".git" or a trailing slash, and no placeholder. `status` is
  *   CANDIDATE (verifiedOn null): the destination is proposed and may be in source files, but nothing may be released
  *   with it. VERIFIED (verifiedOn a date) is the owner's statement that the repository exists, is public, has issues
  *   and private vulnerability reporting enabled; it is signed with the release binding, not checked here.
+ * - Schema sqlorbit-public-repository/2 adds `history`, the public history a release is made on:
+ *   { release, status, parent, ancestors, verifiedOn }. PENDING names no commit and nothing may be released with it.
+ *   VERIFIED names the one parent of that release's snapshot commit and every ancestor, from that parent to the root.
+ *   snapshot.mjs verify compares it with the commit objects (B15).
+ * - `history` writes that record from a fresh full clone of the public repository (DIR), whose origin/main and --tip (the
+ *   tip read from the remote itself, `git ls-remote`) must be the same commit. It contacts nothing: the reading is the
+ *   owner's, made before, and the record says so by its date.
  * - `check` compares repository, homepage and bugs of every packages/<name>/package.json with the destination, and
  *   counts the references that depend on the repository existing. With --release it also refuses a CANDIDATE.
  * - `rewrite` replaces the repository URL FROM (the previous destination, or the development repository) with the
  *   destination in the files that name it for publication. It is a source edit to be committed, never a snapshot-time
  *   transformation: published files stay byte-identical to the release commit. It prints counts only, never FROM.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ReleaseError } from './lib.mjs';
+import { ReleaseError, releaseTag } from './lib.mjs';
 
 export const DESTINATION_PATH = 'scripts/release/public-repository.json';
 export const DESTINATION_SCHEMA = 'sqlorbit-public-repository/1';
 export const DESTINATION_STATUSES = Object.freeze(['CANDIDATE', 'VERIFIED']);
+/** The schema with `history`. A record without it names no parent. */
+export const DESTINATION_HISTORY_SCHEMA = 'sqlorbit-public-repository/2';
 const KEYS = ['schema', 'status', 'url', 'verifiedOn', 'note'];
+const HISTORY_KEYS = ['release', 'status', 'parent', 'ancestors', 'verifiedOn'];
+export const HISTORY_STATUSES = Object.freeze(['PENDING', 'VERIFIED']);
+const SHA1 = /^[0-9a-f]{40}$/;
 const GITHUB_URL = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/([A-Za-z0-9._-]{1,100})$/;
 /** Words a proposed but unchosen destination tends to carry. A real repository named like this is refused too. */
 const PLACEHOLDER = /pending|todo|tbd|placeholder|example|changeme|your-|xxx|owner\/repo|\.invalid/i;
@@ -42,6 +56,63 @@ export function publicationFiles(repo) {
   return out;
 }
 
+const isDay = (v) => typeof v === 'string' && DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+
+/** Every problem of the record's `history` (schema 2). */
+function historyRecordProblems(h) {
+  if (h === null || typeof h !== 'object' || Array.isArray(h)) return ['history must be an object'];
+  const p = [];
+  if (Object.keys(h).join() !== HISTORY_KEYS.join()) p.push(`history must have exactly the fields ${HISTORY_KEYS.join(', ')}, in that order`);
+  if (releaseTag(h.release) === null) p.push('history.release must be the version it is made for');
+  if (!HISTORY_STATUSES.includes(h.status)) p.push(`history.status must be one of ${HISTORY_STATUSES.join(', ')}`);
+  const list = Array.isArray(h.ancestors) ? h.ancestors : null;
+  if (list === null) p.push('history.ancestors must be a list');
+  if (h.status === 'PENDING' && (h.parent !== null || list?.length !== 0 || h.verifiedOn !== null)) p.push('a PENDING history names no commit and no date (parent null, ancestors [], verifiedOn null)');
+  if (h.status === 'VERIFIED') {
+    if (typeof h.parent !== 'string' || !SHA1.test(h.parent)) p.push('history.parent must be a full 40-character lowercase SHA');
+    if (!list?.length || list.some((c) => typeof c !== 'string' || !SHA1.test(c)) || new Set(list).size !== list.length) p.push('history.ancestors must list full, distinct 40-character lowercase SHAs');
+    else if (list[0] !== h.parent) p.push('history.ancestors must start with history.parent');
+    if (!isDay(h.verifiedOn)) p.push('a VERIFIED history needs verifiedOn, the date of the reading of the public repository (YYYY-MM-DD)');
+  }
+  return p;
+}
+
+/**
+ * The parents a commit object itself names. Read from the raw object, so that a replacement ref or a graft in the
+ * checkout cannot answer for it. A commit the checkout does not hold (a shallow clone) throws.
+ */
+export function rawParents(repo, commit) {
+  const text = execFileSync('git', ['-C', repo, '--no-replace-objects', 'cat-file', 'commit', commit], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 26 });
+  return text.slice(0, text.indexOf('\n\n')).split('\n').filter((l) => l.startsWith('parent ')).map((l) => l.slice(7));
+}
+
+/** The linear ancestry of `tip` (included) down to its root, or a ReleaseError when it is not linear or incomplete. */
+export function linearHistory(repo, tip) {
+  const list = [];
+  for (let c = tip; c !== undefined; ) {
+    if (list.length > 10_000) throw new ReleaseError('history', 'more than 10000 commits');
+    list.push(c);
+    let parents;
+    try {
+      parents = rawParents(repo, c);
+    } catch {
+      throw new ReleaseError('history', `${c} is not in ${repo}: a full clone is needed, not a shallow one`);
+    }
+    if (parents.length > 1) throw new ReleaseError('history', `${c} has ${parents.length} parents: the public history must be linear`);
+    c = parents[0];
+  }
+  return list;
+}
+
+/** Why the record names no verified public history for `version`; empty when it does. */
+export function verifiedHistoryProblems(destination, version) {
+  const h = destination.history;
+  if (!h) return [`${DESTINATION_PATH} records no public history for ${version}`];
+  if (h.release !== version) return [`the public history in ${DESTINATION_PATH} is recorded for ${h.release}, not ${version}`];
+  if (h.status !== 'VERIFIED') return [`the public history in ${DESTINATION_PATH} is ${h.status}: the tip of the public repository has not been read and recorded for ${version}`];
+  return [];
+}
+
 /** The destination file, validated. Throws a ReleaseError naming every problem; never returns a partial destination. */
 export function parseDestination(bytes) {
   let d;
@@ -52,8 +123,11 @@ export function parseDestination(bytes) {
   }
   if (d === null || typeof d !== 'object' || Array.isArray(d)) throw new ReleaseError('destination', `${DESTINATION_PATH} must be a JSON object`);
   const p = [];
-  if (Object.keys(d).join() !== KEYS.join()) p.push(`it must have exactly the fields ${KEYS.join(', ')}, in that order`);
-  if (d.schema !== DESTINATION_SCHEMA) p.push(`schema must be "${DESTINATION_SCHEMA}"`);
+  const withHistory = d.schema === DESTINATION_HISTORY_SCHEMA;
+  const fields = withHistory ? [...KEYS, 'history'] : KEYS;
+  if (Object.keys(d).join() !== fields.join()) p.push(`it must have exactly the fields ${fields.join(', ')}, in that order`);
+  if (d.schema !== DESTINATION_SCHEMA && !withHistory) p.push(`schema must be "${DESTINATION_SCHEMA}", or "${DESTINATION_HISTORY_SCHEMA}" with a history`);
+  if (withHistory) p.push(...historyRecordProblems(d.history));
   const m = typeof d.url === 'string' ? GITHUB_URL.exec(d.url) : null;
   if (!m) p.push('url must be https://github.com/OWNER/NAME, without ".git", a trailing slash or anything after the name');
   else {
@@ -63,9 +137,7 @@ export function parseDestination(bytes) {
   if (!DESTINATION_STATUSES.includes(d.status)) p.push(`status must be one of ${DESTINATION_STATUSES.join(', ')}`);
   if (d.status === 'CANDIDATE' && d.verifiedOn !== null) p.push('a CANDIDATE has verifiedOn null');
   if (d.status === 'VERIFIED') {
-    const ok = typeof d.verifiedOn === 'string' && DATE.test(d.verifiedOn) && !Number.isNaN(Date.parse(`${d.verifiedOn}T00:00:00Z`)) &&
-      new Date(`${d.verifiedOn}T00:00:00Z`).toISOString().slice(0, 10) === d.verifiedOn;
-    if (!ok) p.push('a VERIFIED destination needs verifiedOn, the date of the verification (YYYY-MM-DD)');
+    if (!isDay(d.verifiedOn)) p.push('a VERIFIED destination needs verifiedOn, the date of the verification (YYYY-MM-DD)');
   }
   if (typeof d.note !== 'string') p.push('note must be a string');
   if (p.length) throw new ReleaseError('destination', `${DESTINATION_PATH}: ${p.join('; ')}`);
@@ -144,7 +216,7 @@ function main(argv) {
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--release') o.release = true;
-    else if (a === '--from' || a === '--repo') o[a.slice(2)] = rest[++i];
+    else if (['--from', '--repo', '--version', '--public', '--tip', '--date'].includes(a)) o[a.slice(2)] = rest[++i];
     else throw new ReleaseError('usage', `unknown argument ${a}`);
   }
   const repo = resolve(o.repo ?? join(dirname(fileURLToPath(import.meta.url)), '..', '..'));
@@ -167,7 +239,24 @@ function main(argv) {
     console.log(`rewritten: ${n} reference(s) in ${touched} file(s) to the ${destination.status} destination`);
     return 0;
   }
-  if (command !== 'check') throw new ReleaseError('usage', 'commands: check, rewrite');
+  if (command === 'history') {
+    for (const k of ['version', 'public', 'tip', 'date']) if (!o[k]) throw new ReleaseError('usage', `history needs --${k}`);
+    const dir = resolve(o.public);
+    const at = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    const remote = at('config', '--get', 'remote.origin.url').replace(/\.git$/, '').toLowerCase();
+    if (remote !== destination.url.toLowerCase()) throw new ReleaseError('history', `the clone's origin is not ${destination.url}`);
+    const main = at('rev-parse', '--verify', 'refs/remotes/origin/main');
+    if (main !== o.tip) throw new ReleaseError('history', `origin/main of the clone is ${main}, not the tip given (${o.tip}): make a fresh clone and read the remote again`);
+    const ancestors = linearHistory(dir, main);
+    const { owner, name, slug, ...record } = destination;
+    const next = { ...record, schema: DESTINATION_HISTORY_SCHEMA, history: { release: o.version, status: 'VERIFIED', parent: main, ancestors, verifiedOn: o.date } };
+    const text = `${JSON.stringify(next, null, 2)}\n`;
+    parseDestination(text);
+    writeFileSync(file, text);
+    console.log(`history: ${o.version} follows ${main}, ${ancestors.length} public commit(s) down to the root ${ancestors.at(-1)}; written to ${DESTINATION_PATH}`);
+    return 0;
+  }
+  if (command !== 'check') throw new ReleaseError('usage', 'commands: check, rewrite, history');
   const manifests = files.filter((f) => f.endsWith('package.json')).map((path) => ({ path, manifest: JSON.parse(readFileSync(join(repo, ...path.split('/')), 'utf8')) }));
   const problems = metadataProblems(destination, manifests);
   if (o.release) problems.push(...releaseDestinationProblems(destination));

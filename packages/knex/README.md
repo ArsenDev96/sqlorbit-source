@@ -8,16 +8,21 @@ Knex's own `query` events; nothing is patched.
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/knex@0.1.0-alpha.1 knex pg
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/knex@0.1.0-alpha.2 knex pg
 ```
+
+> **On MariaDB or MySQL, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values from
+> the SQL it shows, but for connections recorded through this package it is **not established** that this always works on these
+> servers. The security assessment for this version covers only `@sqlorbit/mysql2` used directly, in named configurations.
+> Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Details](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 Use `mysql2` instead of `pg` for MySQL/MariaDB.
 
@@ -73,6 +78,16 @@ To attribute statements to your application's endpoints, mount the dashboard in 
   without `cancel`.
 - With `@sqlorbit/pg` or `@sqlorbit/mysql2` attached to the same connections and SQLOrbit instance,
   each statement is still recorded once (by the driver integration).
+- **Statements waiting for completion.** At most 1 000 per instrumented Knex instance, and together with
+  every other adapter at most the SQLOrbit option `maxPendingQueries` (default 10 000). Past either, the
+  oldest waiting statement is released and is not recorded when it completes (`abandoned`, or the
+  SQLOrbit counter `pendingEvicted`). The statement itself runs unchanged. A waiting entry holds its start
+  times and request, not its SQL text once the hand-off to a driver integration is decided (M2). Since M3 a
+  waiting entry older than the SQLOrbit option `maxPendingAgeMs` (default 15 minutes) is released too
+  (`pendingExpired`) and its statement is not recorded when it completes.
+- **Unsampled requests (M3).** With `sampleRate < 1` and `alwaysCaptureSlowAndFailed: false`, a statement of
+  an unsampled request keeps no waiting entry and is counted in `sampledOut` (twice when a driver
+  integration is attached to the same connections, once by each).
 
 More: [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/LIMITATIONS.md).
 

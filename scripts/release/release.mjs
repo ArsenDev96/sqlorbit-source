@@ -1,60 +1,46 @@
 #!/usr/bin/env node
 /**
  * Release commands used by .github/workflows/release.yml (RELEASING.md). Nothing here publishes unless
- * `publish --execute` runs inside GitHub Actions with an OIDC token, from a public repository, with every
- * release gate met and EBSA-001's approval verified (scripts/release/ebsa.mjs); the workflow's publish job is
- * disabled until the owner enables it. SQLORBIT_EBSA_OWNER_SIGNERS carries the owner's allowed signers; the
- * workflow takes it from a repository variable, never from an input.
+ * `publish --execute` runs inside GitHub Actions with an OIDC token, from a public repository, with the release
+ * authorized by the owner's signature; the workflow's publish job runs from main only, after the preflight and build
+ * jobs, in the npm-release environment. SQLORBIT_EBSA_OWNER_SIGNERS carries the owner's allowed signers; the workflow
+ * takes it from a repository variable, never from an input.
  *
  *   node scripts/release/release.mjs plan
- *   node scripts/release/release.mjs preflight --version V --tag alpha --commit SHA --confirm "publish @sqlorbit V from SHA"
- *                                              [--check-ci] [--require-branch main]
+ *   node scripts/release/release.mjs preflight --version V --commit SHA --confirm "publish @sqlorbit V from SHA" [--check-ci] [--require-branch main]
+ *   node scripts/release/release.mjs preflight --private --report FILE --version V --commit SHA --confirm "…"
  *   node scripts/release/release.mjs pack --out DIR --commit SHA
  *   node scripts/release/release.mjs publish --manifest DIR/release-manifest.json --manifest-sha256 HEX
- *                                            --version V --tag alpha --commit SHA [--registry URL] [--execute] [--report FILE]
+ *                                            --version V --commit SHA [--registry URL] [--execute] [--report FILE]
  *
- *   node scripts/release/release.mjs preflight --private --report FILE --version V --tag alpha --commit SHA --confirm "…" [--check-ci]
- *
+ * The dist-tag follows from the version (alpha, beta, or latest for a stable version); --tag may name it, and must agree.
  * `publish` without `--execute` only reads the registry and reports what it would publish.
  * SQLORBIT_RELEASE_TEST=1 (tests only) allows a loopback registry and drops the GitHub-only requirements;
  * it never allows any other registry.
  *
- * Split release (scripts/release/snapshot.mjs; PREPARED, NOT ADOPTED). `preflight --private` runs every check of the
- * preflight on the private release commit, EBSA-001 included and unchanged, requires a clean checkout of that commit,
- * and writes a report that lists the checks only the public release repository can make as deferred, never as passed.
- * A checkout whose commit carries release-binding/binding.json is a public release repository: there `preflight`
- * verifies the owner-signed binding, the snapshot and the deferred checks instead of EBSA-001's private evidence, and
- * `publish --execute` runs only with SPLIT_PUBLICATION_ENABLED and the binding verified first, in every mode, because EBSA-001 section 7 requires the full
- * check on the published commit and A2 lets the binding carry its result (A2 rules 4, 5 and 10).
- *
- * Step 283 (O-1 and O-4; SPLIT_PUBLICATION_ENABLED is true only with A2 adopted in the same owner-signed candidate):
- *  - The full EBSA-001 check (ebsa.mjs) is private-only and is loaded only where it runs. A checkout without it cannot
- *    run the single-repository preflight or publish step: they are refused, never passed.
- *  - `preflight --private` records the full check's result on the private release commit in its report (schema 2),
- *    with the policy and approval digests it was made with and, separately checked, whether the split-release
- *    amendment is adopted in that commit. The binding carries that result and the report's digest (snapshot.mjs).
- *  - If publication from a binding is ever enabled, the publish step runs the public preflight's binding verification
- *    again and needs every check of PUBLICATION_CHECKS to pass, the tarballs it publishes and their hosted build
- *    included. It never treats the binding as a replacement for the full check: the full check is what the binding
- *    states was passed, and no binding can be made without it.
+ * Two repositories (scripts/release/snapshot.mjs). `preflight --private` runs the full authorization check
+ * (authorization.private.mjs) on the owner-signed private release commit, requires a clean checkout of it, and writes a
+ * report that lists the checks only the public repository can make as deferred, never as passed. CI is one of them: the
+ * full CI runs once, on the exact public commit. A checkout whose commit carries release-binding/binding.json is a public
+ * release repository: there `preflight` verifies the owner-signed binding, the snapshot, CI and the other deferred checks,
+ * and `publish --execute` runs only with every check of PUBLICATION_CHECKS passed, the tarballs it publishes and their
+ * hosted build included, in every mode. No binding can be made without the full check: the binding states its result.
+ * A checkout with neither the full check nor a binding is refused, never passed.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  APPROVAL_PATH, AUTHORIZATION_FUNCTION, GATES, NPM_REGISTRY, POLICY_PATH, ReleaseError, SIGNERS_ENV, ciSucceeded, describe, gitRepository, httpRegistry,
-  integrityOf, loadWorkspace, lockstepProblems, publishOrder, releaseProblems, runRelease, sha256Of, tarballManifest,
+  APPROVAL_PATH, AUTHORIZATION_FUNCTION, NPM_REGISTRY, POLICY_PATH, ReleaseError, SIGNERS_ENV, ciProblems, describe, gitRepository, httpRegistry,
+  integrityOf, loadWorkspace, lockstepProblems, publishOrder, releaseProblems, releaseTag, runRelease, sha256Of, tarballManifest,
 } from './lib.mjs';
 import { DESTINATION_PATH, parseDestination, releaseDestinationProblems } from './public-repository.mjs';
 import { BINDING_PATH, LIMITATIONS, PENDING_CHECKS, PREFLIGHT_SCHEMA, serialize, splitPublicationProblems, verifyRelease } from './snapshot.mjs';
 
-/**
- * Publishing from a release binding (A2 rule 10): enabled only together with the adoption of amendment A2 in the same
- * owner-signed candidate. Every mode, test mode included, verifies the binding first (splitPublishProblems); see the tests.
- */
+/** Publishing from a release binding is a reviewed switch. Every mode, test mode included, verifies the binding first (splitPublishProblems). */
 export const SPLIT_PUBLICATION_ENABLED = true;
-const SPLIT_REFUSAL = 'publishing from a release binding is not enabled: EBSA-001 section 7 requires the full authorization check on the published commit, and the split check has no adopted policy amendment';
+const SPLIT_REFUSAL = 'publishing from a release binding is not enabled';
 /** The public checks a passing public preflight has made (outside test mode); the rest stay pending after it. */
 const CHECKED_BY_PUBLIC_PREFLIGHT = ['public-repository', 'published-commit-on-main', 'ci-on-published-commit'];
 
@@ -154,45 +140,30 @@ function checkoutProblems(o, workspace) {
   return { problems, head };
 }
 
-/**
- * The full EBSA-001 authorization check, private-only (Step 283, O-4): loaded only where it runs. Returns the module,
- * or null with the reason it is not available; every caller then refuses.
- */
+/** The full authorization check is private-only and is loaded only where it runs. Without it every caller refuses. */
 async function loadAuthorization() {
   try {
-    return { ebsa: await import('./ebsa.mjs'), missing: null };
+    return { check: (await import('./authorization.private.mjs')).releaseAuthorizationProblems, missing: null };
   } catch (e) {
-    return { ebsa: null, missing: e.code ?? e.message };
+    return { check: null, missing: e.code ?? e.message };
   }
 }
 
 async function preflightProblems(o, workspace) {
   const { problems, head } = checkoutProblems(o, workspace);
-  const { ebsa, missing } = await loadAuthorization();
-  if (!ebsa) {
-    problems.push(`EBSA-001: the full authorization check is not available in this checkout (${missing}); nothing can be authorized here`);
-    return { problems, auth: null, ebsa: null, head };
+  const { check, missing } = await loadAuthorization();
+  if (!check) {
+    problems.push(`release policy: the full authorization check is not available in this checkout (${missing}); nothing can be authorized here`);
+    return { problems, auth: null, head };
   }
-  const { releaseAuthorizationProblems } = ebsa;
-  // Release gates and EBSA-001, read from the checked-out commit's Git objects, so a working-tree edit cannot
-  // change the result. G1's text alone never authorizes a release: EBSA-001's approval must verify as well.
-  const gitRepo = gitRepository(repo);
-  const criteria = head ? gitRepo.blob(head, 'RELEASE_CRITERIA.md') : null;
-  if (criteria === null) problems.push('RELEASE_CRITERIA.md cannot be read from the checked-out commit');
-  const auth = releaseAuthorizationProblems({
-    criteriaMarkdown: criteria === null ? '' : criteria.toString('utf8'),
-    git: gitRepo,
-    releaseCommit: head,
-    version: o.version,
-    tag: o.tag,
-    signers: process.env[SIGNERS_ENV],
-  });
+  // Read from the checked-out commit's Git objects, so a working-tree edit cannot change the result.
+  const auth = check({ git: gitRepository(repo), releaseCommit: head, version: o.version, tag: o.tag, signers: process.env[SIGNERS_ENV] });
   problems.push(...auth.problems);
-  // T-5: always stated, so the absence of independent and separate-context assessment is never mistaken for assurance.
+  // Always stated, so the absence of an independent assessment is never mistaken for assurance.
   // With --json, stdout stays pure JSON, so the lines go to stderr.
-  for (const l of auth.limitations ?? []) (o.json ? console.error : console.log)(`assurance limitation: ${l}`);
+  for (const l of auth.limitations) (o.json ? console.error : console.log)(`assurance limitation: ${l}`);
   if (!auth.problems.length) for (const a of auth.attested) console.log(`attested by the owner, not verifiable by this tool: ${a}`);
-  return { problems, auth, ebsa, head };
+  return { problems, auth, head };
 }
 
 /** The commit carries a release binding: this is a checkout of the public release repository (split release). */
@@ -207,11 +178,10 @@ function hasBinding() {
 }
 
 /**
- * Split release, public side: the checkout checks of every preflight, then the owner-signed binding against this
- * checkout (snapshot.mjs verify, B1 to B7 and B11). EBSA-001's evidence is private and ran on the private release
- * commit; its report's digest is in the binding. So did the privacy gate (privacy.mjs): a binding whose privacy evidence
- * is not a PASS from every mandatory scanner for exactly this snapshot fails B11, and so does this preflight. The
- * tarball and rebuild checks run after the build job (release.yml, verify job). The public destination (D-2) must be
+ * Public side: the checkout checks of every preflight, then the owner-signed binding against this checkout (snapshot.mjs
+ * verify). The full authorization check and the privacy gate ran on the private release commit; the binding states their
+ * results, and one whose privacy evidence is not a PASS from every mandatory scanner for exactly this snapshot fails B11.
+ * The tarball and rebuild checks run after the build job (release.yml, verify job). The public destination must be
  * VERIFIED and, outside test mode, be the repository this runs in.
  */
 function publicPreflightProblems(o, workspace, { tarballs, rebuilt } = {}) {
@@ -237,9 +207,8 @@ function publicPreflightProblems(o, workspace, { tarballs, rebuilt } = {}) {
 }
 
 /**
- * Split release, publish step. Reached only if SPLIT_PUBLICATION_ENABLED is true, which needs an adopted amendment
- * (Step 283, O-1, PROPOSED, NOT ADOPTED). The same binding verification as the public preflight, now with the tarballs
- * this step publishes (B8) and the hosted build they come from (B9): every check of PUBLICATION_CHECKS must PASS.
+ * Public side, publish step: the same binding verification as the public preflight, now with the tarballs this step
+ * publishes (B8) and the hosted build they come from (B9). Every check of PUBLICATION_CHECKS must PASS.
  */
 function splitPublishProblems(o) {
   const dir = dirname(resolve(o.manifest));
@@ -249,46 +218,29 @@ function splitPublishProblems(o) {
 }
 
 /**
- * Split release, private side: the report of `preflight --private`. The commit must exist here and be checked out
- * with a clean working tree, because the tarballs and the binding come from exactly the committed tree. The checks
- * only the public release repository can make are listed as deferred; none counts as passed.
+ * Private side: the report of `preflight --private`. The commit must exist here and be checked out with a clean working
+ * tree, because the tarballs and the binding come from exactly the committed tree. The checks only the public release
+ * repository can make, CI on the published commit included, are listed as deferred; none counts as passed.
  */
-async function privatePreflight(o, problems, { auth, ebsa, head }) {
+function privatePreflight(o, problems, { auth, head }) {
   if (!o.report) throw new ReleaseError('usage', 'preflight --private needs --report FILE');
+  if (o['check-ci']) throw new ReleaseError('usage', 'preflight --private has no --check-ci: CI runs once, on the public snapshot commit');
   const g = gitRepository(repo);
   if (/^[0-9a-f]{40}$/.test(o.commit ?? '') && !g.isCommit(o.commit)) problems.push(`${o.commit} is not a commit in this repository`);
   const dirty = git('status', '--porcelain', '--untracked-files=all').split('\n').filter(Boolean);
   if (dirty.length) problems.push(`the working tree is not clean (${dirty.length} changed or untracked path(s)); the tarballs and the binding must come from exactly the committed tree`);
-  // G13 as written (E10): every CI job passes on the exact release commit, here the private release commit R. The
-  // ci.yml run on the published snapshot commit stays a separate, deferred check; neither replaces the other.
-  if (o['check-ci']) {
-    try {
-      const ok = await ciSucceeded({ repository: process.env.GITHUB_REPOSITORY, sha: o.commit, token: process.env.GITHUB_TOKEN });
-      if (!ok) problems.push(`no successful CI run for the private release commit ${o.commit} (G13)`);
-    } catch (e) {
-      problems.push(e.message);
-    }
-  } else if (!testMode) problems.push('CI status of the private release commit not checked (--check-ci) (G13)');
-  // Step 283 (O-1, PROPOSED, NOT ADOPTED): the full check's own result, unchanged, and separately whether the release
-  // commit adopts the split-release amendment. Both are read from the checked-out commit's Git objects.
-  let authorization = null;
-  if (auth && ebsa && head) {
-    const split = ebsa.splitAmendmentProblems({ git: g, releaseCommit: head, version: o.version, tag: o.tag, signers: process.env[SIGNERS_ENV] });
-    problems.push(...split.problems.map((p) => `split release: ${p}`));
-    const digestAt = (path) => {
-      const b = g.blob(head, path);
-      return b === null ? null : sha256Of(b);
-    };
-    authorization = {
-      function: AUTHORIZATION_FUNCTION,
-      result: auth.problems.length === 0 ? 'PASS' : 'FAIL',
-      problems: auth.problems.length,
-      gates: [...GATES],
-      policySha256: digestAt(POLICY_PATH),
-      approvalManifestSha256: digestAt(APPROVAL_PATH),
-      amendment: split.amendment,
-    };
-  }
+  const digestAt = (path) => {
+    const b = g.blob(head, path);
+    return b === null ? null : sha256Of(b);
+  };
+  const authorization = auth && head ? {
+    function: AUTHORIZATION_FUNCTION,
+    result: auth.problems.length === 0 ? 'PASS' : 'FAIL',
+    problems: auth.problems.length,
+    gates: [...auth.gates],
+    policySha256: digestAt(POLICY_PATH),
+    approvalManifestSha256: digestAt(APPROVAL_PATH),
+  } : null;
   const report = {
     schema: PREFLIGHT_SCHEMA,
     ok: problems.length === 0 && authorization?.result === 'PASS',
@@ -314,10 +266,10 @@ async function preflight(o) {
   const split = hasBinding();
   if (o.private && split) throw new ReleaseError('usage', `preflight --private runs on the private release commit, which must not carry ${BINDING_PATH}`);
   const workspace = loadWorkspace(repo);
-  const checked = split ? { ...publicPreflightProblems(o, workspace), auth: null, ebsa: null, head: null } : await preflightProblems(o, workspace);
+  const checked = split ? { ...publicPreflightProblems(o, workspace), auth: null, head: null } : await preflightProblems(o, workspace);
   const { problems } = checked;
-  if (o.private) return await privatePreflight(o, problems, checked);
-  if (!testMode && process.env.SQLORBIT_REPOSITORY_VISIBILITY !== 'public') problems.push(`the repository is ${process.env.SQLORBIT_REPOSITORY_VISIBILITY ?? 'of unknown visibility'}: npm provenance (G10) needs a public repository`);
+  if (o.private) return privatePreflight(o, problems, checked);
+  if (!testMode && process.env.SQLORBIT_REPOSITORY_VISIBILITY !== 'public') problems.push(`the repository is ${process.env.SQLORBIT_REPOSITORY_VISIBILITY ?? 'of unknown visibility'}: npm provenance needs a public repository`);
   if (o['require-branch']) {
     try {
       execFileSync('git', ['-C', repo, 'merge-base', '--is-ancestor', o.commit, `origin/${o['require-branch']}`], { stdio: 'ignore' });
@@ -327,12 +279,11 @@ async function preflight(o) {
   }
   if (o['check-ci']) {
     try {
-      const ok = await ciSucceeded({ repository: process.env.GITHUB_REPOSITORY, sha: o.commit, token: process.env.GITHUB_TOKEN });
-      if (!ok) problems.push(`no successful CI run for ${o.commit} (G13)`);
+      problems.push(...await ciProblems({ repository: process.env.GITHUB_REPOSITORY, sha: o.commit, branch: `candidate/${o.version}`, token: process.env.GITHUB_TOKEN }));
     } catch (e) {
       problems.push(e.message);
     }
-  } else if (!testMode) problems.push('CI status not checked (--check-ci) (G13)');
+  } else if (!testMode) problems.push('CI status not checked (--check-ci)');
   if (o.json) console.log(JSON.stringify({ ok: problems.length === 0, problems }, null, 2));
   else for (const p of problems) console.log(`blocked: ${p}`);
   if (problems.length) {
@@ -402,8 +353,7 @@ export function loadRelease(manifestPath, { version, commit, manifestSha256 }) {
 
 async function publish(o) {
   if (!o.manifest) throw new ReleaseError('usage', 'publish needs --manifest');
-  // Split release: refused in every mode while SPLIT_PUBLICATION_ENABLED is false. Once enabled (A2 rule 10), every mode,
-  // test mode included, first verifies the binding with every check of PUBLICATION_CHECKS (A2 rules 5 and 7).
+  // Every mode, test mode included, first verifies the binding with every check of PUBLICATION_CHECKS.
   const split = hasBinding();
   if (o.execute && split && !SPLIT_PUBLICATION_ENABLED) throw new ReleaseError('not-authorized', SPLIT_REFUSAL);
   if (o.execute && split) {
@@ -417,7 +367,7 @@ async function publish(o) {
     const missing = [];
     if (process.env.GITHUB_ACTIONS !== 'true') missing.push('GitHub Actions');
     if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL) missing.push('an OIDC token (id-token: write)');
-    if (process.env.SQLORBIT_REPOSITORY_VISIBILITY !== 'public') missing.push('a public repository (provenance, G10)');
+    if (process.env.SQLORBIT_REPOSITORY_VISIBILITY !== 'public') missing.push('a public repository (provenance)');
     if (!o['manifest-sha256']) missing.push('--manifest-sha256 from the build job');
     if (!atLeast(process.version, MIN_NODE)) missing.push(`Node.js ${MIN_NODE.join('.')} or later`);
     const npmVersion = (await runNpm(['--version'], process.env)).out.trim();
@@ -451,6 +401,7 @@ async function publish(o) {
 
 async function main() {
   const o = args(process.argv.slice(2));
+  o.tag ??= releaseTag(o.version) ?? undefined;
   const command = o._[0];
   try {
     if (command === 'plan') plan();

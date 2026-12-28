@@ -94,6 +94,8 @@ export function normalizePath(rawPath: string, routeWords: ReadonlySet<string> =
   if (segments.length === 0) return '/';
   const first = segments[0] as string;
   // Compared undecoded: route words never contain "%".
-  const head = routeWords.has(first) ? first : ':param';
-  return segments.length > 1 ? `/${head}/…` : `/${head}`;
+  if (!routeWords.has(first)) return segments.length > 1 ? '/:param/…' : '/:param';
+  // `first` is a slice of the raw URL: a string built on it would keep the whole URL, query string included, reachable from the stored
+  // request record (PRD-07). Concatenating and slicing again flattens it into a string of its own.
+  return ` /${first}${segments.length > 1 ? '/…' : ''}`.slice(1);
 }

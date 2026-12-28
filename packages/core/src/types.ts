@@ -131,6 +131,11 @@ export interface FingerprintInfo {
    * (a dropped executable comment, a cut input) decides nothing, so it cannot leave a later pagination loop unrecognized (DI-2).
    */
   pagingDecided?: boolean;
+  /**
+   * Restricted capture only (M4): whether `nPlusOne.ignore` matched the statement's deterministic fingerprint or normalized
+   * SQL when it was first recorded, since neither is retained (internal).
+   */
+  nPlusOneIgnored?: boolean;
   /** Number of retained events referencing this object (internal bookkeeping). */
   refCount: number;
 }
@@ -154,13 +159,13 @@ export interface QueryEvent {
    */
   paramHash?: string;
   /**
-   * True when `paramHash` did not read every parameter value in full (a bound was reached, or a value's content cannot be read). Equal hashes then
-   * mean "equal as far as read", so this execution never counts towards an "identical parameter values" finding (DI-3). Internal only.
+   * True when not every parameter value was read in full (a bound was reached, or a value's content cannot be read). `paramHash` is then missing or
+   * covers only what was read, so this execution has no part in deciding an N+1 or repeated-query finding (DI-3). Internal only.
    */
   paramsIncomplete?: true;
   /**
    * Like `paramHash`, but without the LIMIT/OFFSET values, for OFFSET-paginated SELECTs whose
-   * paging clause could be isolated. Visible on recorded events and omitted from dashboard HTTP responses.
+   * paging clause could be isolated and whose other values were read in full. Visible on recorded events and omitted from dashboard HTTP responses.
    */
   rowKeyHash?: string;
   /**
@@ -190,6 +195,11 @@ export interface RequestContext {
   queryCount: number;
   dbTimeMs: number;
   errorCount: number;
+  /**
+   * Queries of this request that could have been recorded but were not: collection was suspended, or the
+   * `exceptionalCapture` budget was empty (M3). Absent when none. `queryCount` counts recorded queries only.
+   */
+  uncaptured?: number;
 }
 
 export type WarningKind = 'possible-n-plus-one' | 'repeated-identical-query' | 'slow-query' | 'query-error';

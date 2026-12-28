@@ -9,16 +9,21 @@ dashboard of slow, repeated and failed queries and possible N+1 patterns. It use
 SQLOrbit is a development-first diagnostic tool: it is on by default only when `NODE_ENV` is
 `development` or `test`, and it is not an always-on production monitor.
 
-> **Alpha.** `0.1.0-alpha.1` is the only published SQLOrbit release. The `alpha` and `latest` dist-tags both
-> point to it today; that will change once later versions ship. APIs and defaults may change between
-> alpha versions. The install commands below pin this version with `--save-exact`; use the same
+> **Alpha.** APIs and defaults may change between alpha versions. The `alpha` dist-tag names the newest
+> alpha. The install commands below pin this version with `--save-exact`; use the same
 > version for every `@sqlorbit/*` package.
 
 ## Install
 
 ```bash
-npm install --save-exact @sqlorbit/core@0.1.0-alpha.1 @sqlorbit/http@0.1.0-alpha.1 @sqlorbit/typeorm@0.1.0-alpha.1 typeorm reflect-metadata mysql2
+npm install --save-exact @sqlorbit/core@0.1.0-alpha.2 @sqlorbit/http@0.1.0-alpha.2 @sqlorbit/typeorm@0.1.0-alpha.2 typeorm reflect-metadata mysql2
 ```
+
+> **On MariaDB or MySQL, turn on restricted capture:** `createSQLOrbit({ capture: 'restricted' })`. SQLOrbit removes values from
+> the SQL it shows, but for connections recorded through this package it is **not established** that this always works on these
+> servers. The security assessment for this version covers only `@sqlorbit/mysql2` used directly, in named configurations.
+> Restricted capture keeps no SQL text: rows show a label, the statement type and timings.
+> [Details](https://github.com/ArsenDev96/sqlorbit-source/blob/main/SECURITY.md#sql-confidentiality-protections-and-assurance)
 
 | Requirement | Version |
 |---|---|
@@ -62,6 +67,23 @@ Instead of the `subscribers` option you can attach it at runtime, after `initial
 `instrumentDataSource(dataSource, sqlOrbit)` returns a function that detaches it. Using both on one
 DataSource still records each statement once. In NestJS, use it with
 [`@sqlorbit/nestjs`](https://github.com/ArsenDev96/sqlorbit-source/tree/main/packages/nestjs#readme).
+
+### Without a dashboard, with the production profile (experimental)
+
+```ts
+import { createSQLOrbit } from '@sqlorbit/core';
+import { instrumentDataSource } from '@sqlorbit/typeorm';
+import { DataSource } from 'typeorm';
+
+const sqlOrbit = createSQLOrbit({ profile: 'production', enabled: true, allowInProduction: true });
+const dataSource = new DataSource({ type: 'mariadb', url: process.env.DATABASE_URL });
+instrumentDataSource(dataSource, sqlOrbit);
+// later: sqlOrbit.snapshot(), sqlOrbit.resources().coverage
+```
+
+The profile samples 5 % of requests and retains no SQL text (restricted capture); see the
+[main README](https://github.com/ArsenDev96/sqlorbit-source#production-profile-experimental). It is experimental,
+pending qualification.
 
 ## Lifecycle
 
@@ -110,6 +132,28 @@ completions and failing application subscribers are outside this guarantee.
 - **sql.js** reports either a copy of the parameters or the original array to `afterQuery`, so there SQLOrbit
   identifies a query by its SQL text only. Concurrent queries with the same SQL from different requests get no
   request. Tested with TypeORM's sql.js query runner over a stub database, not with the sql.js package.
+- **Pending queries per runner.** `maxPendingPerRunner`, an option of `createSQLOrbitSubscriber()` and
+  `instrumentDataSource()`, bounds the queries SQLOrbit holds as started but not finished on one query runner:
+  an integer from 1 to 100 000, default 1 000. Past it the oldest is released and counted in `dropped`, and
+  its completion is recorded without a request. Any other value, `null` included, throws
+  `SQLOrbitConfigError`, also while SQLOrbit is disabled. Across all runners, DataSources and adapters the
+  SQLOrbit option `maxPendingQueries` (default 10 000) applies as well: past it the oldest pending entry
+  anywhere is released, counted in the SQLOrbit counter `pendingEvicted` (`sqlOrbit.resources()`), and its
+  completion is recorded without a request, exactly as for `dropped`. Both bounds count entries, not bytes,
+  and neither is a memory budget; the maximum is not a value tested as safe for every workload. Since M2 a
+  pending entry holds no SQL text and no parameter values, only a seeded hash and the length of the text, a
+  number standing for the parameters object, its start times and its request (before: the text and the
+  values, kept for as long as the query did not complete). Since M3 an entry older than the SQLOrbit option
+  `maxPendingAgeMs` (default 15 minutes) is released the same way and counted in `pendingExpired`. Separately, at most
+  `maxPendingPerRunner` numbers (never fewer than 1 000), and one more, are kept per runner to count executions in
+  flight by parameters object, so queries whose completion TypeORM never reports do not add up without bound.
+- **While recording is suspended** (SQLOrbit option `overload`), statements are not hashed. A query that starts while
+  suspended and completes after recording resumes is recorded without a request.
+- **Unsampled requests (M3).** With the SQLOrbit options `sampleRate < 1` and
+  `alwaysCaptureSlowAndFailed: false`, a query of an unsampled request keeps no pending entry and its SQL is
+  not hashed; it is only counted, and its completion is recognized from those counts and not recorded. With
+  `alwaysCaptureSlowAndFailed: true` (the default) every query is still paired, because whether it is slow or
+  fails is known only when it completes.
 - Details and the meaning of the `unpaired`, `ambiguous`, `discarded` and `dropped` counters:
   [LIMITATIONS.md](https://github.com/ArsenDev96/sqlorbit-source/blob/main/LIMITATIONS.md).
 

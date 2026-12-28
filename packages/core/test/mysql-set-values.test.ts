@@ -264,15 +264,13 @@ describe('D3: MariaDB and MySQL system variable values', () => {
       'SET x = DEFAULT',
       'SET GLOBAL init_connect = DEFAULT',
       'SET @@global.v = DEFAULT',
-      'SET x = NULL',
-      'SET x = TRUE',
-      'SET x = FALSE',
       'SET x = ?',
       'SET max_execution_time = ?',
       'SET SESSION wait_timeout = ?',
       'SET sql_mode = ?',
     ];
     for (const sql of unchanged) assertKeptOrWithheld(my(sql), sql, sql);
+    for (const word of ['TRUE', 'FALSE', 'NULL']) assert.equal(my(`SET x = ${word}`), 'SET x = ?'); // SC-1: the values a driver writes unquoted
   });
 
   it('keeps every other use of SET', () => {
@@ -483,8 +481,8 @@ describe('D3: boundaries', () => {
     });
 
     it('only the statement reading stopped in', () => {
-      assert.equal(my('SET GLOBAL init_connect = true; SELECT a FROM t WHERE b = cé').sql, 'SET GLOBAL init_connect = TRUE; SELECT a FROM t WHERE b = c /* rest redacted: encoding not verified */');
-      assert.equal(my('SET GLOBAL init_connect = true;é').sql, 'SET GLOBAL init_connect = TRUE /* rest redacted: encoding not verified */');
+      assert.equal(my('SET GLOBAL init_connect = true; SELECT a FROM t WHERE b = cé').sql, 'SET GLOBAL init_connect = ?; SELECT a FROM t WHERE b = c /* rest redacted: encoding not verified */');
+      assert.equal(my('SET GLOBAL init_connect = true;é').sql, 'SET GLOBAL init_connect = ? /* rest redacted: encoding not verified */');
     });
   });
 

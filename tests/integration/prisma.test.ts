@@ -258,16 +258,24 @@ for (const t of TARGETS) {
       const lens = newLens({ slowQueryThresholdMs: 100 });
       const { prisma } = open(lens);
       try {
-        await inRequest(lens, '/orders', async () => {
+        const { ctx } = await inRequest(lens, '/orders', async () => {
           const items = await prisma.item.findMany({ select: { id: true }, orderBy: { id: 'asc' } });
           for (const item of items) await prisma.item.findUnique({ where: { id: item.id }, select: { secret: true } });
           await prisma.$queryRawUnsafe(t.sleep(0.15));
         });
         const snap = lens.snapshot();
         assert.ok(snap.warnings.some((w) => w.kind === 'possible-n-plus-one' && w.endpoint === 'GET /orders'));
-        assert.equal(snap.summary.slowQueries, 1);
-        const slow = events(lens).find((e) => e.slow);
-        assert.ok(slow && slow.durationMs >= 145 && slow.durationMs < 1000, `slow statement ${slow?.durationMs}`);
+        // A duration is wall-clock time, so no statement has an upper bound on a loaded machine: the slow statements
+        // are checked one by one against their own measured durations, not counted against an assumed total.
+        const recorded = events(lens);
+        const sleeps = recorded.filter((e) => /sleep/i.test(e.info.sql));
+        assert.equal(sleeps.length, 1, 'the one designated slow statement');
+        const slow = sleeps[0]!;
+        assert.ok(slow.slow && slow.durationMs >= 145 && slow.durationMs < 1000, `slow statement ${slow.durationMs}`);
+        assert.equal(slow.request, ctx, 'attributed to its request');
+        for (const e of recorded) assert.equal(e.slow, e.durationMs >= 100, `${e.info.sql}: ${e.durationMs} ms`);
+        assert.equal(snap.summary.slowQueries, recorded.filter((e) => e.slow).length);
+        assert.equal(snap.endpoints.find((x) => x.endpoint === 'GET /orders')?.slowQueries, recorded.filter((e) => e.slow && e.request === ctx).length);
         assert.ok(!JSON.stringify(snap).includes('hunter2'));
       } finally {
         lens.close();

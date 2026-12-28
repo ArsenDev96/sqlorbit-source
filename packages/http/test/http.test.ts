@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { getHeapSnapshot } from 'node:v8';
 import express from 'express';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { SQLOrbit, SQLOrbitConfigError } from '@sqlorbit/core';
@@ -92,6 +93,56 @@ describe('@sqlorbit/http: configuration', () => {
       assert.deepEqual(m(method as string, p as string), { kind: 'not-found' }, `${method} ${p}`);
     }
     assert.equal(requestPathname('//evil.example/__sqlorbit?x=1'), '/evil.example/__sqlorbit');
+  });
+
+  /**
+   * PRD-07 (production readiness audit, milestone M1): requestPathname() matched RegExps against the raw URL, and V8 keeps the subject of the
+   * last successful match reachable process-wide, so the URL and its query string outlived the request. It now uses indexOf and a character
+   * loop. Same results as before, checked against the earlier implementation, and no RegExp subject left behind.
+   */
+  it('requestPathname: unchanged results, without matching a RegExp against the URL', () => {
+    const before = (url: string | undefined): string => {
+      const u = url ?? '/';
+      const q = u.search(/[?#]/);
+      return (q === -1 ? u : u.slice(0, q)).replace(/^[/\\]+/, '/');
+    };
+    const table: Array<[string | undefined, string]> = [
+      [undefined, '/'],
+      ['', ''],
+      ['/', '/'],
+      ['?', ''],
+      ['#', ''],
+      ['?a=1#b', ''],
+      ['/a/b', '/a/b'],
+      ['/a/b?x=1', '/a/b'],
+      ['/a/b#frag?x', '/a/b'],
+      ['/a/b?x#y', '/a/b'],
+      ['//evil.example/__sqlorbit?x=1', '/evil.example/__sqlorbit'],
+      ['\\\\evil.example/x', '/evil.example/x'],
+      ['/\\/\\x?y', '/x'],
+      ['///', '/'],
+      ['relative/path?q', 'relative/path'],
+      ['/a/\\b', '/a/\\b'],
+      ['/%3F/x?y', '/%3F/x'],
+      ['/caf\u00e9/\ud83d\ude00?x', '/caf\u00e9/\ud83d\ude00'],
+    ];
+    for (const [url, expected] of table) {
+      assert.equal(requestPathname(url), expected, String(url));
+      assert.equal(requestPathname(url), before(url), `same as before: ${String(url)}`);
+    }
+    // Generated URLs over the characters that matter here.
+    const alphabet = ['/', '\\', '?', '#', 'a', '%', '.', '\u00e9'];
+    let seed = 7;
+    const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+    for (let n = 0; n < 5000; n++) {
+      let url = '';
+      for (let i = next() % 12; i > 0; i--) url += alphabet[next() % alphabet.length];
+      assert.equal(requestPathname(url), before(url), JSON.stringify(url));
+    }
+    const legacy = RegExp as unknown as { input: string; lastMatch: string };
+    /sentinel/.test('a sentinel subject');
+    requestPathname('//notifications/feed?api_key=fixture-query-value#fragment');
+    assert.equal(legacy.input, 'a sentinel subject', 'no RegExp was matched against the URL');
   });
 });
 
@@ -698,6 +749,92 @@ describe('@sqlorbit/http: failed statements over HTTP (failed-query confidential
     } finally {
       await closeServer(server);
       lens.close();
+    }
+  });
+});
+
+/**
+ * M1.1 (finding F1 of the M1 verification): for an Express mount, @sqlorbit/http builds the template from `req.baseUrl`, which is a slice
+ * of the request URL. A one-segment mount of 13 or more characters (`/organizations`) gave a route string that kept the whole URL,
+ * query string included, reachable from the retained request record. Below the instance's 256 learned route words, learning the
+ * route flattened the string as a side effect; at the limit learning stops, so the URL stayed reachable for as long as the record did.
+ * The stored route is now a string of its own.
+ *
+ * A heap snapshot runs a full garbage collection first (no --expose-gc needed). Markers are synthetic; only reversed copies are kept.
+ * Express keeps the path of the last match on its router layer, so each scenario sends a second, harmless request before the
+ * snapshot: what is then still reachable is held by SQLOrbit, not by Express.
+ */
+describe('@sqlorbit/http: the stored Express route keeps no request URL reachable (M1.1, F1)', () => {
+  const flat = (s: string): string => Buffer.from(s, 'utf8').toString('utf8');
+  const reverse = (s: string): string => [...s].reverse().join('');
+  const marker = (name: string): string => `ZQ${name}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+
+  async function heapHolds(reversed: string): Promise<boolean> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of getHeapSnapshot()) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString('utf8').includes(reverse(reversed));
+  }
+
+  /** One request without a client connection pool, so the client keeps nothing either. */
+  function getOnce(base: string, path: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(`${base}${path}`, { agent: false }, (res: IncomingMessage) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode ?? 0));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  /** Sends one request with a marker in its query string after `learned` route words, then reports what is reachable and stored. */
+  async function scenario(name: string, learned: number) {
+    const lens = lensFor();
+    for (let i = 0; i < learned; i++) lens.context.learnRoute(`/w${i}x/:id`);
+    const http = createSQLOrbitHttp(lens, { auth: { token: TOKEN }, logger: quiet });
+    const app = express();
+    app.use(http.middleware());
+    const router = express.Router();
+    router.get('/:id', (_req, res) => {
+      res.send('ok');
+    });
+    app.use('/organizations', router);
+    const server = createServer(app);
+    const base = await listen(server);
+    const reversed = await (async (): Promise<string> => {
+      const m = marker(name);
+      assert.equal(await getOnce(base, flat(`/organizations/42?api_key=${m}&session=${m}`)), 200);
+      return flat(reverse(m));
+    })();
+    assert.equal(await getOnce(base, '/organizations/7'), 200);
+    await closeServer(server);
+    const held = await heapHolds(reversed);
+    // Read only after the snapshot: comparing a string flattens it, which would hide what it kept reachable.
+    const stored = lens.store.getRequests().map((r) => ({ path: r.path, route: r.route }));
+    lens.close();
+    return { held, stored, words: learned };
+  }
+
+  it('the method finds a URL that only a slice keeps reachable (control)', async () => {
+    let reversed = '';
+    const kept = ((): string => {
+      const m = marker('control');
+      reversed = flat(reverse(m));
+      return flat(`/organizations/42?api_key=${m}`).slice(0, 14); // "/organizations": its parent is the whole URL
+    })();
+    assert.equal(await heapHolds(reversed), true);
+    assert.equal(kept.length, 14);
+  });
+
+  it('holds no request URL before, at and after the learned route-word limit, and keeps the route template', async () => {
+    for (const learned of [0, 255, 256, 300]) {
+      const r = await scenario(`route${learned}`, learned);
+      assert.equal(r.held, false, `${learned} route words learned before the request: the request URL is still reachable`);
+      assert.equal(r.stored.length, 2, String(learned));
+      for (const s of r.stored) {
+        assert.equal(s.route, '/organizations/:id', String(learned));
+        assert.doesNotMatch(`${s.path} ${s.route}`, /[?#]|api_key|ZQ/, String(learned));
+      }
     }
   });
 });

@@ -140,8 +140,6 @@ describe('V-2: PostgreSQL setting values', () => {
       'SET client_min_messages = warning',
       'SET standard_conforming_strings = ON',
       'SET enable_seqscan = off',
-      'SET enable_seqscan = TRUE',
-      'SET enable_seqscan = FALSE',
       'SET x = DEFAULT',
       'SET x TO DEFAULT',
       'SET LOCAL x = DEFAULT',
@@ -163,6 +161,7 @@ describe('V-2: PostgreSQL setting values', () => {
       'ALTER FUNCTION f() SET search_path = public',
     ];
     for (const sql of unchanged) assertKeptOrWithheld(pg(sql), sql, sql);
+    for (const word of ['TRUE', 'FALSE']) assert.equal(pg(`SET enable_seqscan = ${word}`), 'SET enable_seqscan = ?'); // SC-1: a Boolean is a value
   });
 
   it('keeps the statements that are no setting value: transactions, constraints, roles, schema moves, other SETs', () => {
@@ -206,7 +205,6 @@ describe('V-2: PostgreSQL setting values', () => {
       'WITH x AS (SELECT ?) UPDATE t SET c = a',
       'INSERT INTO t (a) VALUES (?) ON CONFLICT (a) DO UPDATE SET c = t.c',
       'ALTER TABLE t ALTER COLUMN c SET DEFAULT now()',
-      'ALTER TABLE t ALTER COLUMN c SET NOT NULL',
       'ALTER TABLE t SET SCHEMA s',
       'ALTER TABLE t SET (fillfactor = ?)',
       'ALTER TABLE t SET TABLESPACE fast',
@@ -215,6 +213,8 @@ describe('V-2: PostgreSQL setting values', () => {
       'SELECT SET FROM t WHERE SET = word',
     ];
     for (const sql of unchanged) assertKeptOrWithheld(pg(sql), sql, sql);
+    // SC-1: an unquoted NULL is always a value.
+    assertKeptOrWithheld(pg('ALTER TABLE t ALTER COLUMN c SET NOT NULL'), 'ALTER TABLE t ALTER COLUMN c SET NOT ?', 'SET NOT NULL');
   });
 
   it('a setting named like a modifier or a command word is still a setting', () => {
